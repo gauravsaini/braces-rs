@@ -29,12 +29,12 @@ Each record: {fn, pattern, options, result} or {fn, pattern, options, error:"Nam
 - `escapeInvalid` (bool) — compile/stringify prefixes invalid-brace `{`/`}` with `\`
 - `step` (number) — fill-range fallback step when pattern has no explicit step: `{1..9},{step:3}` → 1,4,7
 - `quantifiers` — **DEAD OPTION**: documented in README, zero code references; runtime-verified: identical output with/without
-- `capture`, `wrap`, `shorthand`, `strictZeros`, `relaxZeros` — passed through to to-regex-range on the compile path. compile() forces `{wrap:false, toRegex:true, strictZeros:true}` then spreads user options (so user can override). `strictZeros:true` also selects strict zero-padding mode in to-regex-range
+- `capture`, `wrap`, `shorthand`, `strictZeros`, `relaxZeros` — passed through to to-regex-range on the compile path. compile() spreads user options first, then forces `{wrap:false, toRegex:true, strictZeros:true}` — so the user CANNOT override `wrap` (verified: `compile('{a,b}',{wrap:true})` and `{wrap:false}` both give `'(a|b)'`). `strictZeros:true` also selects strict zero-padding mode in to-regex-range
 
 ## 2. Tricky semantics (each verified at runtime)
 
 1. **`]` is always escaped**: parse converts every literal `]` to `\]`. `expand('a]b')` → `['a\\]b']`; `compile(']')` → `'\\]'`. Rust port must do this too.
-2. **Dollar braces are literal, always**: `expand('${a,b}')` → `['${a,b}']`; `compile('${1..3}')` → `'${1..3}'`. (bash parameter-expansion guard; `dollar` flag on brace node)
+2. **Dollar braces are literal in expand, but compile expands the range**: `expand('${a,b}')` → `['${a,b}']`; `expand('${1..3}')` → `['${1..3}']`; but `compile('${1..3}')` → `'$([1-3])'` and `compile('a${1..3}b')` → `'a$([1-3])b'` — the `$` stays a literal prefix while the range compiles. (bash parameter-expansion guard; `dollar` flag on brace node)
 3. **Single-item braces are literal**: `expand('{a}')` → `['{a}']`; `expand('{}')` → `['{}']`; `expand('{,}')` → `['','']` (two empties!); `compile('{,}')` → `'(|)'`.
 4. **Unbalanced braces pass through literally**: `expand('a{b}}c')` → `['a{b}}c']`; `expand('{a,b')` → `['{a,b']`; stray `}` alone is plain text. `compile('{a,b')` → `'{a,b'` (with `escapeInvalid` → `'\\{a,b'`).
 5. **Multi-char / invalid ranges fall back to literal**: `expand('{aa..bb}')` → `['{aa..bb}']`; `expand('{1..2..3..4}')` → literal; `expand('{a..e..x}')` → literal (fillLetters invalidStep → [] → stringify(node) fallback); `expand('{1..5..x}')` → literal. **No error thrown** — silently literal.

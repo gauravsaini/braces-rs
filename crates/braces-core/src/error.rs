@@ -18,7 +18,7 @@ pub enum BracesError {
     /// options.rangeLimit to increase or disable the limit.
     RangeLimit,
     /// SyntaxError: Input length (N), exceeds max characters (M)
-    MaxLength { len: usize, max: usize },
+    MaxLength { len: usize, max: f64 },
     /// TypeError: Expected a string
     ExpectedString,
     /// JS `TypeError: input.padStart is not a function` — raised by
@@ -38,6 +38,19 @@ pub enum BracesError {
     /// object/array). The JS reference throws V8-worded TypeErrors here;
     /// we throw TypeError with a clear message (documented divergence).
     NonStringInput(&'static str),
+    /// TypeError: Cannot convert a Symbol value to a number — JS
+    /// `ToNumeric` coercion of a Symbol `step` (exceedsLimit division
+    /// or fill-range isNumber). Byte-identical to the V8 message.
+    SymbolToNumber,
+    /// TypeError: Cannot convert a BigInt value to a number — JS
+    /// `ToNumeric` coercion of a BigInt `step` in fill-range's isNumber
+    /// (exceedsLimit uses Number(), which converts BigInt fine).
+    BigIntToNumber,
+    /// A JS transform threw mid-fill: fill short-circuits with this so
+    /// no further transform calls or work happen. The entrypoint
+    /// surfaces the stored JS error instead, so this only ever reaches
+    /// JS if the stored error was somehow lost.
+    TransformAborted,
 }
 
 impl BracesError {
@@ -48,7 +61,10 @@ impl BracesError {
             BracesError::MaxLength { .. } => "SyntaxError",
             BracesError::ExpectedString
             | BracesError::PadStartOnNumber
+            | BracesError::SymbolToNumber
+            | BracesError::BigIntToNumber
             | BracesError::NonStringInput(_) => "TypeError",
+            BracesError::TransformAborted => "Error",
         }
     }
 
@@ -60,11 +76,21 @@ impl BracesError {
                     .to_string()
             }
             BracesError::MaxLength { len, max } => {
+                // `max` is an f64 (JS `Math.min(MAX_LENGTH, maxLength)` can
+                // be -1, 2.5, ...); format it with JS number syntax.
+                let max = String::from_utf16_lossy(&crate::jsnum::num_to_string(*max));
                 format!("Input length ({len}), exceeds max characters ({max})")
             }
             BracesError::DepthLimit => "Maximum call stack size exceeded".to_string(),
             BracesError::ExpectedString => "Expected a string".to_string(),
             BracesError::PadStartOnNumber => "input.padStart is not a function".to_string(),
+            BracesError::SymbolToNumber => {
+                "Cannot convert a Symbol value to a number".to_string()
+            }
+            BracesError::BigIntToNumber => {
+                "Cannot convert a BigInt value to a number".to_string()
+            }
+            BracesError::TransformAborted => "transform aborted".to_string(),
             BracesError::NonStringInput(what) => {
                 format!("braces-rs: {what} input is not a string or AST")
             }

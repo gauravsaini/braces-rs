@@ -41,17 +41,10 @@ fn is_number_str(s: &[u16]) -> bool {
     if jsnum::is_integer_str(s) || {
         let t = s;
         // Number.isFinite(+v) && v.trim() !== ''
-        let trimmed_empty = {
-            let mut a = 0;
-            let mut b = t.len();
-            while a < b && (t[a] as u8 as char).is_whitespace() {
-                a += 1;
-            }
-            while b > a && (t[b - 1] as u8 as char).is_whitespace() {
-                b -= 1;
-            }
-            a == b
-        };
+        // `Number.isFinite(+v) && v.trim() !== ''` — trim with the full
+        // JS whitespace set (the old `as u8` cast truncated code units
+        // above U+00FF).
+        let trimmed_empty = jsnum::trim_js(t).is_empty();
         !trimmed_empty && jsnum::to_number(t).is_finite()
     } {
         true
@@ -61,17 +54,19 @@ fn is_number_str(s: &[u16]) -> bool {
 }
 
 fn has_padding(s: &[u16]) -> bool {
-    // /^-?(0+)\d/
+    // /^-?(0+)\d/ — one or more `0`s followed by a digit. The old port
+    // counted *all* leading zeros and then required a further digit, so
+    // all-zero strings ("00", "000") wrongly tested false and
+    // `compile('{000..299}')` lost its zero padding (Lane D find).
     let t = if !s.is_empty() && s[0] == b'-' as u16 {
         &s[1..]
     } else {
         s
     };
-    let mut i = 0;
-    while i < t.len() && t[i] == b'0' as u16 {
-        i += 1;
-    }
-    i > 0 && i < t.len() && t[i] >= b'0' as u16 && t[i] <= b'9' as u16
+    t.len() >= 2
+        && t[0] == b'0' as u16
+        && t[1] >= b'0' as u16
+        && t[1] <= b'9' as u16
 }
 
 fn cache_key(min: &[u16], max: &[u16], o: &RrOptions) -> String {
@@ -131,7 +126,7 @@ pub fn to_regex_range(min: &[u16], max: &[u16], opts: &RrOptions) -> Vec<u16> {
     let max_len = String::from_utf16_lossy(max).encode_utf16().count();
 
     let mut a = a0;
-    let mut b = b0;
+    let b = b0;
     let mut negatives: Vec<Token> = Vec::new();
     let mut positives: Vec<Token> = Vec::new();
 
@@ -163,7 +158,14 @@ pub fn to_regex_range(min: &[u16], max: &[u16], opts: &RrOptions) -> Vec<u16> {
     }
 
     RR_CACHE.with(|c| {
-        c.borrow_mut().insert(key, result.clone());
+        let mut c = c.borrow_mut();
+        // Bound the cache: a fresh range on every call would otherwise
+        // grow it without limit. Clearing above 4096 entries keeps the
+        // hot ranges cached while capping memory.
+        if c.len() >= 4096 {
+            c.clear();
+        }
+        c.insert(key, result.clone());
     });
     result
 }
@@ -238,13 +240,23 @@ fn range_to_pattern(start: &[u16], stop: &[u16], opts: &RrOptions) -> Token {
     let mut count = 0usize;
     for i in 0..start.len() {
         let sd = start[i];
-        let ed = stop[i];
-        if sd == ed {
-            pattern.push(sd);
-        } else if sd != b'0' as u16 || ed != b'9' as u16 {
-            pattern.extend(to_character_class(sd, ed));
-        } else {
-            count += 1;
+        // JS `to-regex-range` zips `start` against `stop` by index, so a
+        // stop shorter than `start` (e.g. "1e+21" vs the 21 digits of
+        // "100000000000000000000") yields `undefined` for the missing
+        // digits — which stringifies into the character class as the
+        // literal "undefined" ("[0-undefined]"), never a panic.
+        let ed = stop.get(i).copied();
+        match ed {
+            Some(ed) if sd == ed => pattern.push(sd),
+            Some(ed) if sd == b'0' as u16 && ed == b'9' as u16 => count += 1,
+            Some(ed) => pattern.extend(to_character_class(sd, ed)),
+            None => {
+                pattern.push(b'[' as u16);
+                pattern.push(sd);
+                pattern.push(b'-' as u16);
+                pattern.extend_from_slice(&u16s("undefined"));
+                pattern.push(b']' as u16);
+            }
         }
     }
     if count > 0 {

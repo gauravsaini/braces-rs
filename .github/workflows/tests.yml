@@ -1,0 +1,166 @@
+# Tests — braces-rs
+#
+# Companion to the user's `.github/workflows/CI.yml` (build + publish
+# pipeline, macOS/Windows): this workflow builds the full
+# `napi.triples` matrix from napi/package.json
+# (Linux x64/arm64 gnu+musl, macOS x64/arm64, Windows x64) with PORTABLE
+# flags and runs the conformance + hardening gates on every native
+# triple. The bench-only `-C target-cpu=native` flag (LEARNINGS.md #12)
+# is FORBIDDEN here: RUSTFLAGS is forced empty so shipped binaries are
+# the same portable build every user gets.
+#
+# Gates (expert review, Steps 4–6):
+#   cargo test --release, tools/check-conformance.js,
+#   napi/test-multigroup.js, napi/test-corpus-artifacts.js (both against
+#   a micromatch/braces v3.0.3 checkout via BRACES_REF),
+#   napi/test-cve-2026-93687.js, napi/test-adversarial.js,
+#   tools/check-silence.sh, tsc --noEmit against napi/index.d.ts, and an
+#   ESM import smoke test.
+#
+# NOTE: napi/test-adversarial.js lands with the Step-4 (CVE/FFI) lane;
+# this workflow expects it to exist at merge time.
+#
+# musl jobs are build-only: a musl-linked .node cannot be loaded by the
+# glibc Node on the runner, so the Node gates are skipped there
+# (cargo test still runs — it does not touch the .node).
+
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # Portable build: never -C target-cpu=native (bench-only flag).
+  RUSTFLAGS: ""
+
+jobs:
+  build:
+    name: build + gates (${{ matrix.target }}, node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            node: 18
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            node: 20
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            node: 20
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            node: 20
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            node: 20
+          - os: macos-14
+            target: aarch64-apple-darwin
+            node: 20
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            node: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Set up Rust (honours rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl toolchain (musl targets only)
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Install napi dependencies
+        working-directory: napi
+        run: npm install --no-audit --no-fund
+
+      - name: Build native binding (portable, release)
+        working-directory: napi
+        run: >
+          node node_modules/@napi-rs/cli/scripts/index.js build
+          --platform --target ${{ matrix.target }} --release
+          --js binding.js --dts binding.d.ts
+          --cargo-cwd ../crates/braces-napi
+
+      - name: Rust tests
+        run: cargo test --release
+
+      - name: Clone micromatch/braces reference (v3.0.3)
+        if: ${{ !contains(matrix.target, 'musl') }}
+        shell: bash
+        run: |
+          git clone --depth 1 --branch 3.0.3 \
+            https://github.com/micromatch/braces \
+            "${{ runner.temp }}/micromatch-braces" \
+          || git clone --depth 1 \
+            https://github.com/micromatch/braces \
+            "${{ runner.temp }}/micromatch-braces"
+          # The multigroup / corpus-artifact suites require() fill-range
+          # out of the clone; install the reference's runtime deps only.
+          npm install --omit=dev --no-audit --no-fund \
+            --prefix "${{ runner.temp }}/micromatch-braces"
+
+      - name: Conformance gate
+        if: ${{ !contains(matrix.target, 'musl') }}
+        shell: bash
+        env:
+          BRACES_REF: ${{ runner.temp }}/micromatch-braces
+        run: node tools/check-conformance.js
+
+      - name: Multigroup + corpus-artifact tests (vs reference)
+        if: ${{ !contains(matrix.target, 'musl') }}
+        shell: bash
+        env:
+          BRACES_REF: ${{ runner.temp }}/micromatch-braces
+        run: |
+          node napi/test-multigroup.js
+          node napi/test-corpus-artifacts.js
+
+      - name: CVE + adversarial tests
+        if: ${{ !contains(matrix.target, 'musl') }}
+        shell: bash
+        env:
+          BRACES_REF: ${{ runner.temp }}/micromatch-braces
+        run: |
+          node napi/test-cve-2026-93687.js
+          node napi/test-adversarial.js
+
+      - name: Silence check
+        shell: bash
+        run: bash tools/check-silence.sh
+
+      - name: Typecheck public API types
+        working-directory: napi
+        run: npm run typecheck
+
+      - name: ESM import smoke test
+        if: ${{ !contains(matrix.target, 'musl') }}
+        shell: bash
+        run: >
+          node --input-type=module -e
+          "import braces from './napi/index.mjs';
+           import { expand } from './napi/index.mjs';
+           const assert = await import('node:assert');
+           assert.deepStrictEqual(braces.expand('{a,b}'), ['a', 'b']);
+           assert.deepStrictEqual(expand('{a,b}'), ['a', 'b']);
+           console.log('esm smoke: OK')"
+
+      - name: Upload built binding
+        uses: actions/upload-artifact@v4
+        with:
+          name: braces-rs-${{ matrix.target }}
+          path: napi/*.node
+          if-no-files-found: error

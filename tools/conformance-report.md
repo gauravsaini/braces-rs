@@ -10,14 +10,19 @@ old `napi/smoke.js` claims:
 - every fixture is called with the pattern **as a string** (the faithful
   drop-in surface)
 
-Corpus: `crates/braces-core/tests/conformance.json` (byte-identical to
-`/mnt/sdb1/braces-rs/state/lane-a/conformance.json`, md5
-`4203a86239f0ccdc01d4ca3f7360726f`). The corpus is never edited.
+Corpus: `crates/braces-core/tests/conformance.json`, md5
+`a85ad413d98ce3e410ca8967fcbad246` — regenerated 2026-11-30 by the final
+expert-review lane (`crates/braces-core/tests/gen-conformance.js`, run
+against the live JS reference on the box): 2119 fixtures, +111 over the
+previous 2008 (fractional-step patterns, NBSP-only inputs, `{000..299}`,
+`1e21`/`1e23`/`1e999999999` ranges, `{step: 1.5}` optset). The corpus is
+never edited by hand.
 
-## Result (before fixes)
+## Result (current)
 
-**1980 pass / 28 fail / 2008 total** — 1 REAL divergence, 27 corpus
-representation artifacts.
+**2092 pass / 27 artifact / 0 real-fail / 2119 total** — the 27 are all
+corpus representation artifacts (§ below), verified by
+`node tools/check-conformance.js` (exit 0).
 
 ## REAL divergence (fixed)
 
@@ -70,8 +75,8 @@ artifact is only that the corpus cannot express that call.
 
 ## Result (after fixes)
 
-Re-run after the padStart fix + rebuild: **1981 pass / 27 artifact /
-0 real-fail** (checker output wording updated 2026-10-20 to say exactly
+Re-run after the padStart fix + rebuild: **2092 pass / 27 artifact /
+0 real-fail / 2119 total** (checker output wording updated 2026-10-20 to say exactly
 that; exit 0 requires zero real failures AND the artifacts suite below
 to be present).
 

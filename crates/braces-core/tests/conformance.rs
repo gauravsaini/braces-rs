@@ -1,4 +1,4 @@
-//! Conformance gate: run the 2008-fixture corpus generated from the JS
+//! Conformance gate: run the 2119-fixture corpus generated from the JS
 //! reference (micromatch/braces v3.0.3) through braces-core and require
 //! 100% pass. Error fixtures compare name + message; the V8-specific
 //! non-string-input TypeErrors compare the error *name* only (documented
@@ -54,8 +54,12 @@ fn opts_from(j: &Json) -> Options {
     }
     if let Some(n) = get("step").and_then(|v| v.as_f64()) {
         o.step = Some(braces_core::options::StepVal::Num(n));
+        o.limit_step = Some(braces_core::options::StepVal::Num(n));
     } else if let Some(s) = get("step").and_then(|v| v.as_str()) {
         o.step = Some(braces_core::options::StepVal::Str(
+            s.encode_utf16().collect(),
+        ));
+        o.limit_step = Some(braces_core::options::StepVal::Str(
             s.encode_utf16().collect(),
         ));
     }
@@ -167,12 +171,12 @@ fn is_v8_error(msg: &str) -> bool {
 #[test]
 fn conformance() {
     let recs = corpus();
-    assert_eq!(recs.len(), 2008, "corpus fixture count");
+    assert_eq!(recs.len(), 2119, "corpus fixture count");
     let mut rep = Report::default();
     let mut empty_default_seen = 0usize;
     let _seen_keys: HashMap<String, usize> = HashMap::new();
 
-    let mut check_err = |rep: &mut Report, idx: usize, rec: &Json, got: Result<(), BracesError>| {
+    let check_err = |rep: &mut Report, idx: usize, rec: &Json, got: Result<(), BracesError>| {
         let expected = rec["error"].as_str().unwrap();
         match got {
             Ok(()) => {
@@ -198,7 +202,7 @@ fn conformance() {
         }
     };
 
-    let mut check_val = |rep: &mut Report, idx: usize, rec: &Json, got: Json| {
+    let check_val = |rep: &mut Report, idx: usize, rec: &Json, got: Json| {
         let expected = &rec["result"];
         if got == *expected {
             rep.pass += 1;
@@ -410,5 +414,5 @@ fn conformance() {
         eprintln!("... and {} more failures", rep.failures.len() - show);
     }
     assert_eq!(rep.fail, 0, "conformance failures: {}", rep.fail);
-    assert_eq!(rep.pass, 2008, "all 2008 fixtures must pass");
+    assert_eq!(rep.pass, 2119, "all 2119 fixtures must pass");
 }

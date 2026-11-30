@@ -143,10 +143,19 @@ pub const MAX_AST_DEPTH: usize = 10_000;
 
 /// Iterative (explicit-stack) depth of the tree rooted at `root`;
 /// the root itself counts as depth 1.
+///
+/// CVE-2026-93687 (G10): a `visited` set keeps this terminating on a
+/// cyclic "tree" (a node reached twice is not re-traversed). On a real
+/// tree no node is ever visited twice, so the result is unchanged.
 pub fn tree_depth(nodes: &[Node], root: NodeId) -> usize {
     let mut max = 0usize;
+    let mut visited = vec![false; nodes.len()];
     let mut stack: Vec<(NodeId, usize)> = vec![(root, 1)];
     while let Some((id, d)) = stack.pop() {
+        if visited[id] {
+            continue;
+        }
+        visited[id] = true;
         if d > max {
             max = d;
         }
@@ -159,9 +168,28 @@ pub fn tree_depth(nodes: &[Node], root: NodeId) -> usize {
 
 /// The CVE-2026-93687 guard: typed `RangeError` instead of a native
 /// stack overflow when an AST is too deep for the recursive walkers.
+///
+/// Iterative traversal with a `visited` set, so it terminates on any
+/// input: a node reached twice means the "tree" has a cycle — i.e.
+/// unbounded depth — which is rejected exactly like depth over the
+/// limit. (Both producers of an `Ast` — the parser and the N-API
+/// converter — build real trees, so no legitimate AST is affected.)
+/// Exits early as soon as the limit is exceeded instead of traversing
+/// the whole tree first.
 pub fn check_depth(nodes: &[Node], root: NodeId) -> Result<(), crate::error::BracesError> {
-    if tree_depth(nodes, root) > MAX_AST_DEPTH {
-        return Err(crate::error::BracesError::DepthLimit);
+    let mut visited = vec![false; nodes.len()];
+    let mut stack: Vec<(NodeId, usize)> = vec![(root, 1)];
+    while let Some((id, d)) = stack.pop() {
+        if visited[id] {
+            return Err(crate::error::BracesError::DepthLimit);
+        }
+        visited[id] = true;
+        if d > MAX_AST_DEPTH {
+            return Err(crate::error::BracesError::DepthLimit);
+        }
+        for &c in &nodes[id].children {
+            stack.push((c, d + 1));
+        }
     }
     Ok(())
 }

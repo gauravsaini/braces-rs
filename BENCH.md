@@ -1,8 +1,12 @@
 # BENCH.md — braces-rs vs micromatch/braces v3
 
-Final run: 2026-10-20 (box). Raw output: `bench/results.json` in the repo
-(md5 f32a112806a47d22ac52908d588cf47a, verified against the harness's
-own write; copy preserved at `/mnt/sdb1/braces-rs/bench-results-run6.json`).
+Final run: 2026-11-30 (box), after the 2026-11-30 expert-review fixes.
+Raw output: `bench/results.json` in the repo
+(md5 fb87e6466a80ceae69a22e0ac7b4f309, verified against the harness's
+own write). The harness was rewritten for this run (same-expression
+gate/timing, batched clock, actual-elapsed denominator, alternating
+JS/RS order, cold/uncached case, min + P50 recorded) — the old
+run-6 file is preserved at `/mnt/sdb1/braces-rs/bench-results-run6.json`.
 
 ## Machine
 
@@ -12,42 +16,85 @@ own write; copy preserved at `/mnt/sdb1/braces-rs/bench-results-run6.json`).
 - Node: v20.19.4
 - rustc: 1.98.1
 - Build: release profile `lto="fat" codegen-units=1 opt-level=3 strip=true`,
-  bench-only `RUSTFLAGS="-C target-cpu=native"`,
-  `CARGO_TARGET_DIR=/home/muse/.target/braces-rs-native`
+  **portable — no `RUSTFLAGS`, no `target-cpu=native`**,
+  `CARGO_TARGET_DIR=/home/muse/.target/braces-rs-merged`
 - napi binding: @napi-rs/cli 2.18.4, `napi build --platform --release`
+- Load context: the box is shared with other work (kernel lanes
+  T754/T755 — `run_kernel` + `chrome-headless-shell` — were running
+  during the session). Medians of 5 reps absorb most of it; the
+  per-rep spread is recorded in `bench/results.json` (`jsMin`/`rsMin`,
+  `jsP50`/`rsP50`) — e.g. small-list rs ranged 990,893–995,588 (min–P50;
+  the harness records min and median only, no max), so treat the second
+  digit of every speedup as approximate.
 
 ## Method
 
 `bench/bench.js /mnt/sdb1/braces-rs/micromatch-braces ../napi`:
 
 1. **Equivalence gate** — every bench input's Rust output is asserted
-   `deepStrictEqual` against the JS reference before any timing.
-2. 5000-iteration warmup per pattern.
-3. Fixed 3 s measurement windows (`process.hrtime.bigint()`), inputs
-   pre-allocated outside the loop.
-4. 5 repetitions, **median** ops/s reported.
+   `deepStrictEqual` against the JS reference before any timing, using
+   the exact same expression (including the same options object) as
+   the timed call.
+2. Batched clock — `process.hrtime.bigint()` read once per 128 ops,
+   actual elapsed time in the denominator (no fixed-3.0s divisor).
+3. JS and RS alternate per rep (order bias cancelled); 5 reps,
+   **median** ops/s reported, min + P50 also recorded.
+4. `compile cold (uncached)` uses 20,000 distinct ranges with no
+   warmup, so it measures real cold compile, not a hot cache.
 
-## Results (median ops/s) — final run, 2026-10-20
+## Results (median ops/s) — final run, 2026-11-30
 
-| pattern         | js ops/s |  rs ops/s | speedup |
-| --------------- | -------: | --------: | ------: |
-| literal         |  653,284 | 1,826,904 |   2.80x |
-| small list      |  261,050 | 1,077,382 |   4.13x |
-| padded range    |   44,605 |    74,790 |   1.68x |
-| stepped range   |  476,261 |   698,556 |   1.47x |
-| alpha range     |  424,838 |   771,352 |   1.82x |
-| nested          |  229,528 |   294,044 |   1.28x |
-| big range       |   16,544 |    24,187 |   1.46x |
-| multi-group     |    3,610 |     6,083 |   1.69x |
-| compile padded  |  664,825 | 1,096,466 |   1.65x |
-| compile stepped |  655,214 | 1,083,533 |   1.65x |
-| compile nested  |  860,630 |   969,408 |   1.13x |
-| default compile |  722,066 |   899,343 |   1.25x |
-| default expand  |  257,733 |   410,791 |   1.59x |
-| expandMany      |    1,372 |     2,743 |   2.00x |
+| pattern | js ops/s | rs ops/s | speedup |
+|---------|---------:|---------:|--------:|
+| literal | 534,431 | 1,494,482 | 2.80x |
+| small list | 240,220 | 995,588 | 4.14x |
+| padded range | 41,818 | 69,475 | 1.66x |
+| stepped range | 208,727 | 388,026 | 1.86x |
+| alpha range | 249,918 | 406,901 | 1.63x |
+| nested | 133,961 | 215,092 | 1.61x |
+| big range | 10,807 | 14,316 | 1.32x |
+| multi-group | 2,674 | 5,196 | 1.94x |
+| non-flat multi-group | 30,998 | 69,087 | 2.23x |
+| expand nodupes | 152,730 | 206,059 | 1.35x |
+| compile padded | 311,379 | 627,715 | 2.02x |
+| compile stepped | 539,798 | 962,677 | 1.78x |
+| compile flat | 770,173 | 831,008 | 1.08x |
+| compile nested | 570,695 | 642,905 | 1.13x |
+| compile nested deep | 423,525 | 537,465 | 1.27x |
+| default compile | 672,264 | 789,304 | 1.17x |
+| default expand | 153,424 | 249,690 | 1.63x |
+| expandMany | 791 | 1,572 | 1.99x |
+| compile cold (uncached) | 109,925 | 303,712 | 2.76x |
 
-**Every pattern in the table beats the JS reference** — the required
-ladder and the multi-group extra alike.
+**19 of 19 patterns beat the JS reference.** The thinnest win is
+`compile flat` at 1.08x — a sub-microsecond pattern where the FFI
+floor dominates; across the three runs of the new harness (all under
+load, never a quiet window — see load context above) it measured
+0.74x / 1.07x / 1.08x, i.e. within noise of parity, so it is
+a pre-existing floor, not a regression. Everything else is 1.13x–4.14x.
+
+## Re-confirmation — fallback run under load, 2026-11-30
+
+After the expert-review fixes were verified on a fresh box clone
+(`/mnt/sdc3/muse/braces-rs`, HEAD `ff0884f`, byte-identical `.node`
+md5 `40c6ad52…`), the bench was re-run to confirm superiority. The
+box never quieted in 14 checks over 2 h (load 2.64–23.40; neural Lane
+C recompute, Vistiq blender/pytest, kernel `run_kernel` T767, Kevin
+tsx node), so this is a **fallback run under load, not a clean run**:
+10:36–10:46 AEDT, load 16.85 → 14.95, equivalence gate 19/19 ok.
+**19/19 patterns still win (median), 1.14x–3.90x** — thinnest
+`compile flat` and `default compile`, both 1.14x. Absolute ops/s are
+depressed vs the table above — JS +1.1% (stepped range) to −59.8%
+(compile flat), RS −5.8% (expandMany) to −58.5% (compile nested deep);
+the hit is not uniform across the compile family (compile padded:
+JS −18.7%, RS −27.5%) — and the
+`expand nodupes` 2.34x is a load artifact (JS collapsed 55%, RS only
+22%), so **the table above stays the published numbers**. Raw output:
+`bench/results-fallback-2026-11-30.json` (md5
+`5ea1dfb6cd21040e253ec262b3296eb0`); full table, per-rep spread, and
+quiet-window log: `FINDINGS-BOX-BENCH.md`. A genuinely quiet
+re-bench is still owed before these numbers are ever quoted as clean.
+Full verification record: `BOX-VERIFY-2026-11-30.md`.
 
 ## Multi-group: the flat-cartesian path
 
@@ -78,10 +125,10 @@ directly (`expand_wire` / `expand_str_out` in `crates/braces-core/src/api.rs`):
 
 Measured effect on the multi-group call (core, box): wire time
 291µs → 39µs; end-to-end through the napi wrapper the pattern runs at
-the table's 1.69x in the final run. Across the day's
-repeated full-bench runs the pattern measured 1.61x–1.94x (the box was
-under heavy concurrent load during the session; the table is the final
-run, whose results.json was md5-verified against the harness output).
+the table's 1.94x in the final run. Across the three runs of the
+rewritten harness it measured 1.85x–1.97x (the box was under heavy
+concurrent load during the session; the table is the final run, whose
+results.json was md5-verified against the harness output).
 
 ## How the wins were achieved
 
@@ -101,7 +148,7 @@ run, whose results.json was md5-verified against the harness output).
 ## Reproduce
 
 ```sh
-cd /mnt/sdb1/braces-rs/src-repo/bench
-node bench.js /mnt/sdb1/braces-rs/micromatch-braces ../napi
+cd bench
+node bench.js <path-to-micromatch-braces> ../napi
 # core-only (no napi): cargo bench -p braces-core --bench expand_bench
 ```

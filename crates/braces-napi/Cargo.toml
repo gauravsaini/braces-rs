@@ -12,7 +12,7 @@ name = "braces_napi"
 
 [dependencies]
 braces-core = { path = "../braces-core" }
-napi = { version = "2.12", features = ["napi4", "serde-json"] }
+napi = { version = "2.12", features = ["napi6"] }
 napi-derive = "2.12"
 mimalloc-safe = { version = "0.1", features = ["skip_collect_on_exit"] }
 

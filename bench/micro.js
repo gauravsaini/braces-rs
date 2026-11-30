@@ -1,6 +1,12 @@
 'use strict';
 // Micro-bench: isolate FFI floor, per-string conversion cost, input conversion.
-const native = require('/mnt/sdb1/braces-rs/src-repo/napi/binding.js');
+//
+// Dev-only scratch probe (not part of `npm test` or CI). It requires the
+// native binding next to it: run from the repo root as
+// `node bench/micro.js`. The old version hardcoded an absolute box path
+// (/mnt/sdb1/braces-rs/src-repo/napi/binding.js); it now resolves the
+// binding relative to this file so it works on any checkout.
+const native = require('../napi/binding.js');
 
 function time(name, fn, iters = 200000) {
   for (let i = 0; i < 5000; i++) fn(); // warmup

@@ -38,8 +38,35 @@ const rethrow =
     }
   };
 
-/** Empty/absent options cross as `undefined` — zero per-field N-API reads. */
-const nopts = (o) => (o && Object.keys(o).length > 0 ? o : undefined);
+/**
+ * Empty/absent options cross as `undefined` — zero per-field N-API reads.
+ * The native layer reads all 16 option fields on every call (it must:
+ * property access follows the prototype chain, so inherited options are
+ * honoured — G17), which costs ~3µs per call, more than a tiny expand
+ * itself. So an empty PLAIN object short-circuits here, where the check
+ * is nearly free: zero own enumerable keys AND a standard prototype
+ * (`Object.prototype` or `null`) means no option can exist anywhere in
+ * the chain. Anything else passes through untouched — in particular
+ * `Object.create({expand: true})` (zero own keys, custom prototype)
+ * keeps working, because the native layer reads it by property access.
+ * (Known corner, same as the pre-review code: a non-enumerable option
+ * prop, or a polluted `Object.prototype`, is missed by this check —
+ * `Object.keys` only sees own enumerable keys.)
+ */
+const nopts = (o) => {
+  if (o == null || typeof o !== 'object') return undefined;
+  if (Object.keys(o).length === 0) {
+    // A non-enumerable own option (e.g. a `defineProperty`'d `step`)
+    // is still visible to the reference's property reads
+    // (`exceedsLimit` sees it) even though no spread does — so only
+    // short-circuit when there are no own keys at all. (F6 revised.)
+    if (Object.getOwnPropertyNames(o).length === 0) {
+      const proto = Object.getPrototypeOf(o);
+      if (proto === Object.prototype || proto === null) return undefined;
+    }
+  }
+  return o;
+};
 
 /** Unpack `{ offsets, data }` (end-offsets into one joined string). */
 function unpackStrings(p) {
@@ -108,11 +135,46 @@ const isAstLike = (v) => v !== null && typeof v === 'object' && 'type' in v;
  * string, depending on `options.expand`. Non-string inputs follow the
  * reference's dispatch (create() per pattern; array flattening), with the
  * default fn's expand&&nodupes dedupe.
+ *
+ * G17: an array containing any non-string element is dispatched
+ * per-element via `braces.create` (the reference does exactly this);
+ * all-string arrays keep the single native call.
  */
 const braces = (input, options) => {
   const o = nopts(options);
-  if (typeof input === 'string' || Array.isArray(input)) {
+  if (typeof input === 'string') {
     return unpackPacked(bracesFnNative(input, o));
+  }
+  if (Array.isArray(input)) {
+    // Indexed loop, not `every`: `every` skips holes, so a sparse array
+    // reached the native call and died with an N-API type error instead
+    // of the reference's `TypeError: Cannot read properties of
+    // undefined (reading 'length')` (F14). A hole reads as `undefined`
+    // here and takes the per-element path, where `create(undefined)`
+    // throws exactly that.
+    let allStrings = true;
+    for (let i = 0; i < input.length; i++) {
+      if (typeof input[i] !== 'string') {
+        allStrings = false;
+        break;
+      }
+    }
+    if (allStrings) {
+      return unpackPacked(bracesFnNative(input, o));
+    }
+    let output = [];
+    for (const pattern of input) {
+      const result = braces.create(pattern, options);
+      if (Array.isArray(result)) {
+        output.push(...result);
+      } else {
+        output.push(result);
+      }
+    }
+    if (options && options.expand === true && options.nodupes === true) {
+      output = [...new Set(output)];
+    }
+    return output;
   }
   const r = braces.create(input, options);
   const out = Array.isArray(r) ? r.slice() : [r];
@@ -191,7 +253,7 @@ braces.expand = (input, options) => {
     );
   }
   const t = typeof input;
-  if (t === 'number' || t === 'boolean' || t === 'bigint') {
+  if (t === 'number' || t === 'boolean' || t === 'bigint' || t === 'symbol') {
     throw new TypeError(`Cannot create property 'queue' on ${t} '${String(input)}'`);
   }
   if (!isAstLike(input)) {
@@ -203,9 +265,13 @@ braces.expand = (input, options) => {
 /**
  * Process a pattern and return either an expanded array
  * (if `options.expand` is true) or a compiled regex-compatible string.
- * Non-string inputs mirror the reference: null/undefined throw reading
- * `.length`; other values have `.length === undefined`, so the
- * short-circuit is skipped and compile() yields '' (or expand() throws).
+ *
+ * G17: mirrors the reference exactly —
+ * `if (input === '' || input.length < 3) return [input]` (so short
+ * strings, short arrays, and other values with `.length < 3` come back
+ * wrapped), otherwise `options.expand !== true ? compile : expand`
+ * (so an AST input without `expand` compiles instead of returning `''`).
+ * null/undefined still throw reading `.length`.
  */
 braces.create = (input, options) => {
   const o = nopts(options);
@@ -218,10 +284,13 @@ braces.create = (input, options) => {
       `Cannot read properties of ${input === null ? 'null' : 'undefined'} (reading 'length')`,
     );
   }
+  if (input.length < 3) {
+    return [input];
+  }
   if (options && options.expand === true) {
     return braces.expand(input, o);
   }
-  return '';
+  return braces.compile(input, o);
 };
 
 /**

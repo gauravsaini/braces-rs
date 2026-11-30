@@ -11,10 +11,8 @@ use crate::error::BracesError;
 use crate::expand;
 pub use crate::expand::Rope;
 use crate::fill::{fill, FillOptions, FillOut};
-use crate::jsnum;
 use crate::options::Options;
 use crate::parse;
-use crate::parse::MAX_LENGTH;
 use crate::stringify::{stringify_ast as stringify_nodes, stringify_subtree};
 use crate::utils::{exceeds_limit, reduce, zeroish};
 use std::collections::HashSet;
@@ -25,12 +23,17 @@ fn to_units(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-/// A pattern with no `{`, `}`, `\`, `]`, NBSP or ZWNBSP parses to verbatim
-/// text (those are the only characters `parse` transforms in text): the
-/// walk reduces to the input itself, so we skip parse+walk entirely.
+/// A pattern with no `{`, `}`, `\`, `]`, NBSP, ZWNBSP — and no quote
+/// chars unless `keep_quotes` is set — parses to verbatim text (those are
+/// the only characters `parse` transforms in text): the walk reduces to
+/// the input itself, so we skip parse+walk entirely.
 /// `transform` is gated off for expand (it only fires inside range fills);
 /// `quantifiers` for compile (it only affects brace compilation).
-fn is_plain_literal(units: &[u16]) -> bool {
+fn is_plain_literal(units: &[u16], keep_quotes: bool) -> bool {
+    // `parse` strips paired quotes whenever `keepQuotes` is false, so a
+    // quote char disqualifies the literal fast path unless quotes are kept
+    // (verified against the reference: expand('"hello"') === ["hello"],
+    // expand('"hello"', { keepQuotes: true }) === ['"hello"']).
     units.iter().all(|&c| {
         c != b'{' as u16
             && c != b'}' as u16
@@ -38,6 +41,8 @@ fn is_plain_literal(units: &[u16]) -> bool {
             && c != b']' as u16
             && c != 0x00A0
             && c != 0xFEFF
+            && (keep_quotes
+                || (c != b'"' as u16 && c != b'\'' as u16 && c != b'`' as u16))
     })
 }
 
@@ -73,7 +78,7 @@ fn simple_range(units: &[u16]) -> Option<(Vec<u16>, Vec<u16>, Option<Vec<u16>>)>
         !s.is_empty() && s.iter().all(|&c| (b'0' as u16..=b'9' as u16).contains(&c))
     };
     let is_alpha = |s: &[u16]| -> bool {
-        s.len() == 1 && (s[0] as u8).is_ascii_alphabetic()
+        s.len() == 1 && s[0] < 128 && (s[0] as u8).is_ascii_alphabetic()
     };
     if !((is_int(a) && is_int(b)) || (is_alpha(a) && is_alpha(b))) {
         return None;
@@ -88,26 +93,23 @@ fn simple_range(units: &[u16]) -> Option<(Vec<u16>, Vec<u16>, Option<Vec<u16>>)>
 
 /// The same maxLength check `parse` performs, for the fast paths.
 fn check_max_length(units: &[u16], opts: &Options) -> Result<(), BracesError> {
-    let max = match opts.max_length {
-        Some(m) => MAX_LENGTH.min(m),
-        None => MAX_LENGTH,
-    };
+    let max = parse::resolve_max_length(opts.max_length);
     if (units.len() as f64) > max {
         return Err(BracesError::MaxLength {
             len: units.len(),
-            max: jsnum::num_to_string(max)
-                .iter()
-                .map(|&c| c as u8 as char)
-                .collect::<String>()
-                .parse::<usize>()
-                .unwrap_or(0),
+            max,
         });
     }
     Ok(())
 }
 
+/// Lossy UTF-16 → String: lone surrogates (reachable from alpha ranges
+/// such as `{\u{D7FF}..\u{E000}..2}` via `fromCharCode`) become U+FFFD
+/// instead of panicking. This is a documented residual divergence from
+/// the JS reference, which preserves lone surrogates end to end; full
+/// UTF-16 preservation is a napi-layer concern, not a core one.
 pub fn from_units(v: &[u16]) -> String {
-    String::from_utf16(v).expect("parser only produces valid UTF-16")
+    String::from_utf16_lossy(v)
 }
 
 /// The `braces()` input: a single pattern or an array of patterns.
@@ -155,17 +157,6 @@ pub fn parse_value(input: &Value, opts: &Options) -> Result<Ast, BracesError> {
     }
 }
 
-fn apply_post(mut items: Vec<String>, opts: &Options) -> Vec<String> {
-    if opts.noempty {
-        items.retain(|s| !s.is_empty());
-    }
-    if opts.nodupes {
-        let mut seen = HashSet::with_capacity(items.len());
-        items.retain(|s| seen.insert(s.clone()));
-    }
-    items
-}
-
 /// `braces.expand(input, options)` — `input` is a pattern string or an AST.
 pub fn expand_str(input: &str, opts: &Options) -> Result<Vec<String>, BracesError> {
     Ok(expand_units(input, opts)?
@@ -195,7 +186,7 @@ enum ExpandOut {
 
 fn expand_str_out(input: &str, opts: &Options) -> Result<ExpandOut, BracesError> {
     let units = to_units(input);
-    if is_plain_literal(&units) && opts.transform.is_none() {
+    if is_plain_literal(&units, opts.keep_quotes) && opts.transform.is_none() {
         check_max_length(&units, opts)?;
         if units.is_empty() {
             return Ok(ExpandOut::Items(apply_post_units(Vec::new(), opts)));
@@ -208,7 +199,7 @@ fn expand_str_out(input: &str, opts: &Options) -> Result<ExpandOut, BracesError>
         if let Some(step) = &st {
             args.push(step.clone());
         }
-        if crate::utils::exceeds_limit(&args, opts.step_num(), opts.range_limit) {
+        if crate::utils::exceeds_limit(&args, &opts.limit_step, opts.range_limit)? {
             return Err(BracesError::RangeLimit);
         }
         let fopts = crate::fill::FillOptions::from_options(opts, false);
@@ -238,22 +229,77 @@ fn expand_str_out(input: &str, opts: &Options) -> Result<ExpandOut, BracesError>
 
 /// Pack plain items into the napi wire format: `[count: u32][cumulative
 /// offsets: u32 * count][data]`, all as UTF-16 units in one buffer.
-fn pack_items(items: &[Vec<u16>]) -> Vec<u16> {
-    let total: usize = items.iter().map(|v| v.len()).sum();
-    let mut buf: Vec<u16> = Vec::with_capacity(2 + items.len() * 2 + total);
-    let c = items.len() as u32;
-    buf.push((c & 0xFFFF) as u16);
-    buf.push((c >> 16) as u16);
+/// Checked arithmetic throughout: a count or cumulative offset that does
+/// not fit in u32 (or a capacity that overflows usize) is a typed
+/// `RangeError`, never a wrap or a `capacity overflow` panic.
+fn pack_items(items: &[Vec<u16>]) -> Result<Vec<u16>, BracesError> {
+    let total: usize = items.iter().map(|v| v.len()).try_fold(0usize, |acc, l| {
+        acc.checked_add(l).ok_or(BracesError::RangeLimit)
+    })?;
+    let count = u32::try_from(items.len()).map_err(|_| BracesError::RangeLimit)?;
+    let cap = 2usize
+        .checked_add(
+            items
+                .len()
+                .checked_mul(2)
+                .ok_or(BracesError::RangeLimit)?,
+        )
+        .and_then(|c| c.checked_add(total))
+        .ok_or(BracesError::RangeLimit)?;
+    let mut buf: Vec<u16> = Vec::new();
+    buf.try_reserve_exact(cap)
+        .map_err(|_| BracesError::RangeLimit)?;
+    buf.push((count & 0xFFFF) as u16);
+    buf.push((count >> 16) as u16);
     let mut pos: u32 = 0;
     for it in items {
-        pos += it.len() as u32;
+        pos = pos
+            .checked_add(u32::try_from(it.len()).map_err(|_| BracesError::RangeLimit)?)
+            .ok_or(BracesError::RangeLimit)?;
         buf.push((pos & 0xFFFF) as u16);
         buf.push((pos >> 16) as u16);
     }
     for it in items {
         buf.extend_from_slice(it);
     }
-    buf
+    Ok(buf)
+}
+
+/// Pack already-materialised ropes into the wire format (same checked
+/// arithmetic as `pack_items`; the rope bytes themselves are written by
+/// `Rope::write_many`).
+fn pack_ropes(ropes: &[Rope]) -> Result<Vec<u16>, BracesError> {
+    let total: usize = ropes
+        .iter()
+        .map(|r| r.unit_len())
+        .try_fold(0usize, |acc, l| {
+            acc.checked_add(l).ok_or(BracesError::RangeLimit)
+        })?;
+    let count = u32::try_from(ropes.len()).map_err(|_| BracesError::RangeLimit)?;
+    let cap = 2usize
+        .checked_add(
+            ropes
+                .len()
+                .checked_mul(2)
+                .ok_or(BracesError::RangeLimit)?,
+        )
+        .and_then(|c| c.checked_add(total))
+        .ok_or(BracesError::RangeLimit)?;
+    let mut buf: Vec<u16> = Vec::new();
+    buf.try_reserve_exact(cap)
+        .map_err(|_| BracesError::RangeLimit)?;
+    buf.push((count & 0xFFFF) as u16);
+    buf.push((count >> 16) as u16);
+    let mut pos: u32 = 0;
+    for r in ropes {
+        pos = pos
+            .checked_add(u32::try_from(r.unit_len()).map_err(|_| BracesError::RangeLimit)?)
+            .ok_or(BracesError::RangeLimit)?;
+        buf.push((pos & 0xFFFF) as u16);
+        buf.push((pos >> 16) as u16);
+    }
+    Rope::write_many(ropes, &mut buf);
+    Ok(buf)
 }
 
 // ---------------------------------------------------------------------------
@@ -290,12 +336,12 @@ fn flat_brace_items(
     };
     // invalid / dollar: the walk appends the stringified subtree as one item.
     if invalid == Some(true) || dollar {
-        // `stringify_subtree` recurses — keep the CVE depth guard for
-        // this branch only (bail to the general path, which raises the
-        // typed error). Every other flat branch is structurally shallow:
-        // the list dance bails on any child with nodes, and the range
-        // branch recurses nowhere except its stringify fallback, which
-        // is guarded the same way below.
+        // `stringify_subtree` is iterative now, but keep the CVE depth
+        // guard for this branch (bail to the general path, which raises
+        // the typed error). Every other flat branch is structurally
+        // shallow: the list dance bails on any child with nodes, and
+        // the range branch calls stringify only through its fallback,
+        // which is guarded the same way below.
         if crate::ast::tree_depth(&ast.nodes, node) > crate::ast::MAX_AST_DEPTH {
             return None;
         }
@@ -313,10 +359,18 @@ fn flat_brace_items(
     // range nodes exactly like the walk relies on).
     if ranges > 0 {
         let args = reduce(ast, node);
-        if exceeds_limit(&args, opts.step_num(), opts.range_limit) {
-            return Some(Err(BracesError::RangeLimit));
+        match exceeds_limit(&args, &opts.limit_step, opts.range_limit) {
+            Ok(true) => return Some(Err(BracesError::RangeLimit)),
+            Ok(false) => {}
+            Err(e) => return Some(Err(e)),
         }
-        let fopts = FillOptions::from_options(opts, false);
+        // Displaced options (see expand.rs): a fractional pattern step
+        // puts the 4th reduce element in fill's options slot.
+        let fopts = if args.len() >= 4 {
+            FillOptions::default()
+        } else {
+            FillOptions::from_options(opts, false)
+        };
         let out = match fill(
             args.first().map(|v| v.as_slice()).unwrap_or(&[]),
             args.get(1).map(|v| v.as_slice()),
@@ -329,8 +383,8 @@ fn flat_brace_items(
         return Some(Ok(match out {
             FillOut::List(items) if !items.is_empty() => items,
             _ => {
-                // Stringify fallback recurses over the subtree — same
-                // depth guard as the invalid branch.
+                // Stringify fallback over the subtree — same depth
+                // guard as the invalid branch.
                 if crate::ast::tree_depth(&ast.nodes, node) > crate::ast::MAX_AST_DEPTH {
                     return None;
                 }
@@ -362,6 +416,15 @@ fn flat_brace_items(
             _ => {
                 // A child the walk would recurse into is not flat.
                 if cn.has_nodes() {
+                    return None;
+                }
+                // An empty Text child (from `""` / `''`) is skipped by the
+                // general walk, shifting the comma dance — the flat path
+                // would disagree, so bail to the walk (verified:
+                // expand('{"",a}') === ["a"], expand('{""}') === [""]).
+                if cn.ty == NodeType::Text
+                    && matches!(&cn.value, Some(v) if v.is_empty())
+                {
                     return None;
                 }
                 if let Some(v) = &cn.value {
@@ -459,6 +522,11 @@ fn flat_segments(
 /// APIs. The general walk is a left-to-right cartesian product, so the
 /// last segment varies fastest — identical order.
 fn cartesian_items(segments: &[Vec<Vec<u16>>]) -> Vec<Vec<u16>> {
+    // Zero segments means the input stripped to nothing (NBSP/ZWNBSP
+    // only): the reference expands that to `[]`, not `[""]`.
+    if segments.is_empty() {
+        return Vec::new();
+    }
     let mut result: Vec<Vec<u16>> = vec![Vec::new()];
     for seg in segments {
         let mut next = Vec::with_capacity(result.len().saturating_mul(seg.len()));
@@ -484,32 +552,68 @@ fn cartesian_items(segments: &[Vec<Vec<u16>>]) -> Vec<Vec<u16>> {
 /// separate counting pass. `nodupes` falls back to the materialised
 /// path (rare, opt-in); `noempty` filters zero-length outputs while
 /// assembling the final buffer.
-fn flat_wire(segments: &[Vec<Vec<u16>>], opts: &Options) -> Option<Vec<u16>> {
+///
+/// Returns `Ok(None)` when the output count overflows usize (caller falls
+/// back to the general walk); arithmetic that would wrap a u32 offset or
+/// overflow a capacity is `Err(RangeLimit)`. Empty segments (NBSP/ZWNBSP
+/// -only input) pack to a zero-item buffer, never an index panic on
+/// `segments[0]`.
+fn flat_wire(
+    segments: &[Vec<Vec<u16>>],
+    opts: &Options,
+) -> Result<Option<Vec<u16>>, BracesError> {
+    if segments.is_empty() {
+        return Ok(Some(pack_items(&[])?));
+    }
     let mut count: usize = 1;
     for seg in segments {
         if seg.is_empty() {
-            return Some(pack_items(&[]));
+            return Ok(Some(pack_items(&[])?));
         }
-        count = count.checked_mul(seg.len())?;
+        count = match count.checked_mul(seg.len()) {
+            Some(c) => c,
+            None => return Ok(None),
+        };
     }
     let _ = count;
     if opts.nodupes {
-        return Some(pack_items(&apply_post_units(cartesian_items(segments), opts)));
+        return Ok(Some(pack_items(&apply_post_units(
+            cartesian_items(segments),
+            opts,
+        ))?));
     }
     // Level 0: the first segment's items, concatenated.
     let mut data: Vec<u16> = Vec::new();
     let mut ends: Vec<u32> = Vec::with_capacity(segments[0].len());
     for item in &segments[0] {
         data.extend_from_slice(item);
-        ends.push(data.len() as u32);
+        ends.push(u32::try_from(data.len()).map_err(|_| BracesError::RangeLimit)?);
     }
     // Levels 1..: extend every current output by every next item.
     for seg in &segments[1..] {
-        let seg_total: usize = seg.iter().map(|i| i.len()).sum();
+        let seg_total: usize = seg.iter().map(|i| i.len()).try_fold(0usize, |acc, l| {
+            acc.checked_add(l).ok_or(BracesError::RangeLimit)
+        })?;
         let cur_count = ends.len();
-        let mut next: Vec<u16> =
-            Vec::with_capacity(data.len() * seg.len() + seg_total * cur_count);
-        let mut next_ends: Vec<u32> = Vec::with_capacity(cur_count * seg.len());
+        let seg_growth = seg_total
+            .checked_mul(cur_count)
+            .ok_or(BracesError::RangeLimit)?;
+        let cap = data
+            .len()
+            .checked_mul(seg.len())
+            .and_then(|d| d.checked_add(seg_growth))
+            .ok_or(BracesError::RangeLimit)?;
+        let mut next: Vec<u16> = Vec::new();
+        next.try_reserve_exact(cap)
+            .map_err(|_| BracesError::RangeLimit)?;
+        let mut next_ends: Vec<u32> = Vec::new();
+        next_ends
+            .try_reserve_exact(
+                cur_count
+                    .checked_mul(seg.len())
+                    .ok_or(BracesError::RangeLimit)?,
+            )
+            .map_err(|_| BracesError::RangeLimit)?;
         let mut start = 0usize;
         for &end in &ends {
             let out = &data[start..end as usize];
@@ -517,7 +621,9 @@ fn flat_wire(segments: &[Vec<Vec<u16>>], opts: &Options) -> Option<Vec<u16>> {
             for item in seg {
                 next.extend_from_slice(out);
                 next.extend_from_slice(item);
-                next_ends.push(next.len() as u32);
+                next_ends.push(
+                    u32::try_from(next.len()).map_err(|_| BracesError::RangeLimit)?,
+                );
             }
         }
         data = next;
@@ -539,14 +645,27 @@ fn flat_wire(segments: &[Vec<Vec<u16>>], opts: &Options) -> Option<Vec<u16>> {
             }
             k
         };
-        let kept_total: usize = kept.iter().map(|&l| l as usize).sum();
-        let mut buf: Vec<u16> = Vec::with_capacity(2 + kept.len() * 2 + kept_total);
-        let n = kept.len() as u32;
+        let kept_total: usize = kept.iter().map(|&l| l as usize).try_fold(
+            0usize,
+            |acc, l| acc.checked_add(l).ok_or(BracesError::RangeLimit),
+        )?;
+        let cap = 2usize
+            .checked_add(
+                kept.len()
+                    .checked_mul(2)
+                    .ok_or(BracesError::RangeLimit)?,
+            )
+            .and_then(|c| c.checked_add(kept_total))
+            .ok_or(BracesError::RangeLimit)?;
+        let mut buf: Vec<u16> = Vec::new();
+        buf.try_reserve_exact(cap)
+            .map_err(|_| BracesError::RangeLimit)?;
+        let n = u32::try_from(kept.len()).map_err(|_| BracesError::RangeLimit)?;
         buf.push((n & 0xFFFF) as u16);
         buf.push((n >> 16) as u16);
         let mut pos: u32 = 0;
         for &l in &kept {
-            pos += l;
+            pos = pos.checked_add(l).ok_or(BracesError::RangeLimit)?;
             buf.push((pos & 0xFFFF) as u16);
             buf.push((pos >> 16) as u16);
         }
@@ -561,10 +680,20 @@ fn flat_wire(segments: &[Vec<Vec<u16>>], opts: &Options) -> Option<Vec<u16>> {
             prev = end;
         }
         let _ = total;
-        return Some(buf);
+        return Ok(Some(buf));
     }
-    let mut buf: Vec<u16> = Vec::with_capacity(2 + ends.len() * 2 + total);
-    let n = ends.len() as u32;
+    let cap = 2usize
+        .checked_add(
+            ends.len()
+                .checked_mul(2)
+                .ok_or(BracesError::RangeLimit)?,
+        )
+        .and_then(|c| c.checked_add(total))
+        .ok_or(BracesError::RangeLimit)?;
+    let mut buf: Vec<u16> = Vec::new();
+    buf.try_reserve_exact(cap)
+        .map_err(|_| BracesError::RangeLimit)?;
+    let n = u32::try_from(ends.len()).map_err(|_| BracesError::RangeLimit)?;
     buf.push((n & 0xFFFF) as u16);
     buf.push((n >> 16) as u16);
     for &e in &ends {
@@ -572,24 +701,7 @@ fn flat_wire(segments: &[Vec<Vec<u16>>], opts: &Options) -> Option<Vec<u16>> {
         buf.push((e >> 16) as u16);
     }
     buf.extend_from_slice(&data);
-    Some(buf)
-}
-
-/// Try the flat-cartesian path on already-decoded input units. Parses once;
-/// `None` means "not flat" (caller falls back). No separate depth pass:
-/// flat shapes are structurally shallow (see `flat_brace_items`), and the
-/// two recursive stringify branches carry their own CVE depth guard.
-fn try_flat_wire(units: &[u16], opts: &Options) -> Option<Result<Vec<u16>, BracesError>> {
-    let mut ast = match parse::parse(units, &opts.for_parse()) {
-        Ok(a) => a,
-        Err(e) => return Some(Err(e)),
-    };
-    let segments = match flat_segments(&mut ast, opts) {
-        Some(Ok(s)) => s,
-        Some(Err(e)) => return Some(Err(e)),
-        None => return None,
-    };
-    Some(Ok(flat_wire(&segments, opts)?))
+    Ok(Some(buf))
 }
 
 pub fn expand_str_ropes(input: &str, opts: &Options) -> Result<Vec<Rope>, BracesError> {
@@ -606,29 +718,23 @@ pub fn expand_str_ropes(input: &str, opts: &Options) -> Result<Vec<Rope>, Braces
 pub fn expand_wire(input: &str, opts: &Options) -> Result<Vec<u16>, BracesError> {
     // Flat-cartesian interception: only when the two zero-parse fast
     // paths do not apply (they stay strictly faster for their shapes).
+    // The input is parsed ONCE here: the flat path and the general-walk
+    // fallback share this AST (previously the flat attempt parsed, then
+    // the fallback re-encoded and re-parsed on every non-flat pattern).
     let units = to_units(input);
-    if !is_plain_literal(&units) && simple_range(&units).is_none() {
-        if let Some(w) = try_flat_wire(&units, opts) {
-            return w;
+    if !is_plain_literal(&units, opts.keep_quotes) && simple_range(&units).is_none() {
+        let mut ast = parse_units(&units, opts)?;
+        if let Some(flat) = flat_segments(&mut ast, opts) {
+            let segments = flat?;
+            if let Some(w) = flat_wire(&segments, opts)? {
+                return Ok(w);
+            }
         }
+        return Ok(pack_ropes(&expand_ast_ropes(&mut ast, opts)?)?);
     }
     Ok(match expand_str_out(input, opts)? {
-        ExpandOut::Items(items) => pack_items(&items),
-        ExpandOut::Ropes(ropes) => {
-            let total: usize = ropes.iter().map(|r| r.unit_len()).sum();
-            let c = ropes.len() as u32;
-            let mut buf: Vec<u16> = Vec::with_capacity(2 + ropes.len() * 2 + total);
-            buf.push((c & 0xFFFF) as u16);
-            buf.push((c >> 16) as u16);
-            let mut pos: u32 = 0;
-            for r in &ropes {
-                pos += r.unit_len() as u32;
-                buf.push((pos & 0xFFFF) as u16);
-                buf.push((pos >> 16) as u16);
-            }
-            Rope::write_many(&ropes, &mut buf);
-            buf
-        }
+        ExpandOut::Items(items) => pack_items(&items)?,
+        ExpandOut::Ropes(ropes) => pack_ropes(&ropes)?,
     })
 }
 
@@ -681,7 +787,7 @@ pub fn compile_str(input: &str, opts: &Options) -> Result<String, BracesError> {
 /// Same, but returns UTF-16 units (lets the napi layer skip a transcode).
 pub fn compile_units(input: &str, opts: &Options) -> Result<Vec<u16>, BracesError> {
     let units = to_units(input);
-    if is_plain_literal(&units) {
+    if is_plain_literal(&units, opts.keep_quotes) {
         check_max_length(&units, opts)?;
         return Ok(units);
     }
@@ -704,9 +810,15 @@ pub fn compile_units(input: &str, opts: &Options) -> Result<Vec<u16>, BracesErro
                 return Ok(range);
             }
         }
-        // Empty regex: the walk falls through to the children, which for a
-        // bare range brace stringify back to the pattern itself.
-        return Ok(units);
+        // Empty regex (e.g. an invalid step made `fill` return `[]`):
+        // the walk falls through to the children, which for a bare range
+        // brace stringify back to the pattern itself — unless
+        // `escapeInvalid` is set, in which case the walk escapes it
+        // (`\{1..5\}`, verified against the reference).
+        if !opts.escape_invalid {
+            return Ok(units);
+        }
+        // Else fall through to parse + compile below.
     }
     let mut ast = parse_units(&units, opts)?;
     compile::compile(&mut ast, opts)

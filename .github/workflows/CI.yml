@@ -40,25 +40,28 @@ jobs:
             target: aarch64-pc-windows-msvc
             arch: x64
             build: pnpm build --target aarch64-pc-windows-msvc
-          # Linux builds disabled due to CI runner availability issues
-          # - host: ubuntu-20.04
-          #   target: x86_64-unknown-linux-gnu
-          #   arch: x64
-          #   build: pnpm build --target x86_64-unknown-linux-gnu
-          # - host: ubuntu-20.04
-          #   target: aarch64-unknown-linux-gnu
-          #   arch: x64
-          #   build: pnpm build --target aarch64-unknown-linux-gnu --use-napi-cross
-          # - host: ubuntu-20.04
-          #   target: x86_64-unknown-linux-musl
-          #   arch: x64
-          #   setup_zig: true
-          #   build: pnpm build --target x86_64-unknown-linux-musl --zig
-          # - host: ubuntu-20.04
-          #   target: aarch64-unknown-linux-musl
-          #   arch: x64
-          #   setup_zig: true
-          #   build: pnpm build --target aarch64-unknown-linux-musl --zig
+          # Linux builds re-enabled by the 2026-11-30 final expert review
+          # (F2): ubuntu-20.04 is EOL, so x86_64 uses ubuntu-22.04 and
+          # aarch64 builds natively on ubuntu-24.04-arm (no --use-napi-cross;
+          # setup-node arch must match the runner: arm64 there, x64 on 22.04).
+          - host: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            arch: x64
+            build: pnpm build --target x86_64-unknown-linux-gnu
+          - host: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: arm64
+            build: pnpm build --target aarch64-unknown-linux-gnu
+          - host: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            arch: x64
+            setup_zig: true
+            build: pnpm build --target x86_64-unknown-linux-musl --zig
+          - host: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            arch: arm64
+            setup_zig: true
+            build: pnpm build --target aarch64-unknown-linux-musl --zig
 
     name: stable - ${{ matrix.settings.target }} - node@22
     runs-on: ${{ matrix.settings.host }}
@@ -89,6 +92,21 @@ jobs:
         if: ${{ matrix.settings.setup_zig }}
         with:
           version: 0.13.0
+
+      # Rust 1.98 added -Wl,--fix-cortex-a53-843419 as unconditional
+      # pre_link_args for aarch64 Linux targets (rust-lang/rust#155453),
+      # and zig 0.13.0's cc driver rejects that flag even though its
+      # bundled lld implements it — so the aarch64-musl --zig build
+      # fails with zero repo changes. tools/zig-shim/zig is a drop-in
+      # zig that strips only that flag and execs the real zig.
+      # Scoped to aarch64-unknown-linux-musl only; x86_64-musl is
+      # unaffected and every other target is untouched.
+      - name: Use zig shim (strip --fix-cortex-a53-843419, aarch64-musl only)
+        if: ${{ matrix.settings.target == 'aarch64-unknown-linux-musl' }}
+        run: |
+          chmod +x tools/zig-shim/zig
+          echo "$GITHUB_WORKSPACE/tools/zig-shim" >> "$GITHUB_PATH"
+        shell: bash
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -169,11 +187,82 @@ jobs:
       - name: Test bindings
         run: pnpm test
 
+      # No reference clone needed here: check-conformance.js runs the
+      # committed corpus against the wrapper, and test-adversarial.js runs
+      # standalone (dual-mode needs BRACES_REF — see tests.yml).
+      - name: Conformance + adversarial gates
+        run: |
+          node tools/check-conformance.js
+          node napi/test-adversarial.js
+
+      - name: Typecheck public API types
+        working-directory: napi
+        run: pnpm run typecheck
+
+  test-linux-binding:
+    name: Test bindings on ${{ matrix.settings.target }} - node@${{ matrix.node }}
+    needs:
+      - build
+    strategy:
+      fail-fast: false
+      matrix:
+        settings:
+          - host: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            arch: x64
+          - host: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: arm64
+        node:
+          - '22'
+    runs-on: ${{ matrix.settings.host }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          architecture: ${{ matrix.settings.arch }}
+
+      - name: Install dependencies
+        run: |
+          pnpm install
+          cd napi && pnpm install
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: bindings-${{ matrix.settings.target }}
+          path: napi
+
+      - name: List packages
+        run: ls -R napi
+        shell: bash
+
+      - name: Test bindings
+        run: pnpm test
+
+      - name: Conformance + adversarial gates
+        run: |
+          node tools/check-conformance.js
+          node napi/test-adversarial.js
+
+      - name: Typecheck public API types
+        working-directory: napi
+        run: pnpm run typecheck
+
   publish:
     name: Publish
     runs-on: ubuntu-latest
     needs:
       - test-macOS-windows-binding
+      - test-linux-binding
     if: success() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     steps:
       - uses: actions/checkout@v4

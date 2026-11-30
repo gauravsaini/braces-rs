@@ -5,58 +5,54 @@
 
 /** Options object mirroring the micromatch/braces v3 option surface. */
 export interface BracesOptions {
-  maxLength?: number;
-  expand?: boolean;
-  nodupes?: boolean;
-  noempty?: boolean;
-  rangeLimit?: number | boolean;
-  transform?: string | ((...args: any[]) => any);
-  keepEscaping?: boolean;
-  keepQuotes?: boolean;
-  escapeInvalid?: boolean;
-  step?: number | string;
-  quantifiers?: boolean;
-  capture?: boolean;
-  wrap?: boolean;
-  shorthand?: boolean;
-  strictZeros?: boolean;
-  relaxZeros?: boolean;
+  maxLength?: number
+  expand?: boolean
+  nodupes?: boolean
+  noempty?: boolean
+  rangeLimit?: number | boolean
+  transform?: string | ((...args: any[]) => any)
+  /**
+   * A truthy, non-function, non-string `transform` (e.g. `42`, `{}`):
+   * the reference fails lazily with `TypeError: format is not a
+   * function` the first time a range is filled — never eagerly.
+   */
+  transformInvalid: boolean
+  keepEscaping?: boolean
+  keepQuotes?: boolean
+  escapeInvalid?: boolean
+  /**
+   * NOTE: `step` is deliberately NOT a field here — its
+   * number-or-string type cannot express function / Symbol / BigInt
+   * steps (F5). It is read separately by `opt_step` and passed to
+   * `to_core_options` as a `StepVal`.
+   */
+  quantifiers?: boolean
+  capture?: boolean
+  wrap?: boolean
+  shorthand?: boolean
+  strictZeros?: boolean
+  relaxZeros?: boolean
 }
-export declare function expand(pattern: string, options?: object | undefined | null): U16String;
-export declare function expandMany(
-  patterns: Array<string>,
-  options?: object | undefined | null,
-): PackedBatch;
-export declare function compile(pattern: string, options?: object | undefined | null): U16String;
-export declare function create(
-  pattern: string,
-  options?: object | undefined | null,
-): PackedStrings | U16String;
-export declare function bracesFn(
-  input: string | Array<string>,
-  options?: object | undefined | null,
-): U16String;
-export declare function parse(pattern: string, options?: object | undefined | null): object;
-export declare function expandAst(astObj: object, options?: object | undefined | null): U16String;
-export declare function compileAst(astObj: object, options?: object | undefined | null): U16String;
-export declare function stringify(
-  input: string | object,
-  options?: object | undefined | null,
-): string;
-export declare function stringifyString(
-  pattern: string,
-  options?: object | undefined | null,
-): string;
+export declare function expand(pattern: U16String, options?: object | undefined | null): U16String
+export declare function expandMany(patterns: Array<U16String>, options?: object | undefined | null): PackedBatch
+export declare function compile(pattern: U16String, options?: object | undefined | null): U16String
+export declare function create(pattern: U16String, options?: object | undefined | null): PackedStrings | U16String
+export declare function bracesFn(input: U16String | Array<U16String>, options?: object | undefined | null): U16String
+export declare function parse(pattern: U16String, options?: object | undefined | null): object
+export declare function expandAst(astObj: object, options?: object | undefined | null): U16String
+export declare function compileAst(astObj: object, options?: object | undefined | null): U16String
+export declare function stringify(input: U16String | object, options?: object | undefined | null): string
+export declare function stringifyString(pattern: U16String, options?: object | undefined | null): string
 export interface PackedStrings {
-  offsets: Uint32Array;
-  data: U16String;
+  offsets: Uint32Array
+  data: U16String
 }
 /**
  * Batch variant of [`PackedStrings`]: flat offsets for all strings plus
  * cumulative per-row string counts.
  */
 export interface PackedBatch {
-  offsets: Uint32Array;
-  rowEnds: Uint32Array;
-  data: U16String;
+  offsets: Uint32Array
+  rowEnds: Uint32Array
+  data: U16String
 }

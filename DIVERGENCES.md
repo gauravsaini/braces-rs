@@ -2,7 +2,7 @@
 
 braces-rs aims for byte-for-byte parity. Under the **exact** napi-wrapper
 checker (`tools/check-conformance.js`: JSON value equality, error
-name+message equality), 1981/2008 corpus fixtures pass; the 27 remaining
+name+message equality), 2092/2119 corpus fixtures pass; the 27 remaining
 are corpus representation artifacts (§6), not implementation divergences.
 The following are the only known intentional or engine-forced divergences.
 
@@ -31,17 +31,30 @@ phrasing while the real reference (on that newer Node) would differ.
 ## 2. `transform` calling convention on the napi fast path
 
 In the reference, `options.transform` is a JS function called as
-`transform(value, index, options)` and its return value is used verbatim
-(a function returning a number inserts the number into the string).
+`transform(value, index)` (two arguments — `options` is NOT passed) and
+its return value is used verbatim.
 
 braces-rs supports both:
 
-- **JS function** — called back across the FFI boundary. Faithful,
-  including the case where the function returns a non-string (the
-  reference then crashes with `input.padStart is not a function` when
-  padding applies; braces-rs reproduces that error).
+- **JS function** — called back across the FFI boundary. Faithful for
+  string and number returns (byte-identical, including `-0`, `NaN`,
+  `Infinity`, `1e21`); other return types are coerced with the global
+  `String()` (same semantics as JS, including `Symbol` and objects with
+  a throwing `toString`); a transform that throws propagates its error
+  immediately; re-entrant transforms (calling `braces.*` inside the
+  transform) work. One corner differs (§8): a non-string/non-number
+  return on a padded range is `String(val)`-padded here, while the
+  reference throws `TypeError: input.padStart is not a function`.
 - **String tag** (`'double' | 'alphaFoo' | 'prefixN'`) — a native fast
   path used by the conformance corpus; not part of the upstream API.
+  Any other truthy non-function transform raises a lazy
+  `TypeError: format is not a function` when a range is filled (never
+  eagerly — matching the reference); falsy values mean "no transform".
+
+Boolean options are strict `=== true` in the reference (and here),
+except `keepEscaping`, which is truthy. One corner differs (§8):
+`capture: 1` is strict in the general path but truthy in the
+`to-regex-range` single-step branch.
 
 ## 3. Error construction cost
 
@@ -62,7 +75,7 @@ plain `string[]` / `string[][]` exactly as the reference does.
 
 ## 5. What is NOT diverged
 
-- 1981 of 2008 corpus fixtures are byte-identical through the napi
+- 2092 of 2119 corpus fixtures are byte-identical through the napi
   wrapper under **exact** comparison (value JSON equality, error
   name+message equality) — verified by `tools/check-conformance.js`
   (see `tools/conformance-report.md`). The remaining 27 are corpus
@@ -105,3 +118,38 @@ programmatic ASTs, never via string input under the 10,000-char cap) get
 a typed `RangeError: Maximum call stack size exceeded` from the core
 walkers and the napi AST-object converter, instead of a native stack
 overflow. No input the reference handles successfully can hit the guard.
+All walkers (parse / expand / compile / stringify / AST conversion) are
+iterative on explicit heap stacks, so they cannot overflow the native
+stack at any stack size — verified down to 512 KB stacks, including
+wide-but-shallow ASTs (depth 2, 100,000 nodes) and cyclic ASTs, which
+surface the typed `RangeError` instead of crashing.
+
+## 8. Known residual divergences (found by the 2026-11-30 expert review)
+
+- **Ranges at/above 2^53 with a sub-ULP step (deliberate safety
+  divergence).** `{9007199254740992..9007199254740994}` and `{1e23..1e23}`
+  hang the reference forever (V8 fatal error) because `a += step` never
+  advances in f64 arithmetic. braces-rs detects the stagnation and
+  returns the endpoint instead (`["9007199254740992"]`, `["1e+23"]`)
+  rather than hanging.
+- **Lone UTF-16 surrogates.** The core works in UTF-16 units, so
+  surrogates *generated* by a range (`compile`/`expand` of
+  `'{\uD7FF..\uE000..2}'`) are preserved byte-identically to the
+  reference. But a lone surrogate *in the input string*
+  (`expand('\uD800')`) becomes U+FFFD (the Rust `String` boundary is
+  lossy), and the AST round-trip `compile(parse(...))` of a
+  surrogate-producing range yields U+FFFD per surrogate, while the
+  reference (and the direct `compile(string)` path) preserve them.
+- **Programmatic AST with a `text` root.** `expand({type: 'text', value:
+  'a'})` returns `[]` here; the reference throws a `TypeError`.
+- **Padded range + non-string transform return.** The reference throws
+  `TypeError: input.padStart is not a function`; braces-rs returns
+  `String(val)` padded (the core has no third transform-result variant
+  to express "threw inside pad").
+- **`capture: 1`.** `compile('{1..2}', {capture: 1})` returns `'(1|2)'`
+  here vs `'((1|2))'` in the reference (the `|a-b| == 1` branch is
+  truthy in `to-regex-range`, the general branch is strict).
+- **`parse().input` is absent by design.** The reference's AST nodes
+  carry the input string; braces-rs omits it (adding it would break the
+  sanitized-AST conformance corpus, whose parse fixtures carry no
+  `input`).

@@ -1,0 +1,87 @@
+#!/bin/sh
+# zig shim for the aarch64-unknown-linux-musl napi build.
+#
+# Why: Rust 1.98.0 (rust-lang/rust#155453) adds
+# `-Wl,--fix-cortex-a53-843419` as unconditional pre_link_args to the
+# aarch64 Linux target specs. The napi-rs v2 `--zig` path shells out to
+# bare `zig cc`, and zig 0.13.0's driver rejects that linker flag
+# ("unsupported linker arg") even though its bundled lld implements it.
+# This shim strips the flag (in every spelling rustc/zig can emit) and
+# execs the real zig found later on PATH. It changes nothing else:
+# every other argument is passed through byte-for-byte, in order.
+#
+# Usage (CI, aarch64-unknown-linux-musl only): prepend this directory
+# to PATH before the napi build, e.g.
+#   chmod +x tools/zig-shim/zig
+#   echo "$GITHUB_WORKSPACE/tools/zig-shim" >> "$GITHUB_PATH"
+set -eu
+
+# Resolve this shim's own directory, so the PATH scan below can skip it.
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+# Find the real zig: first executable `zig` on PATH whose directory is
+# not this shim's directory.
+REAL_ZIG=""
+OLD_IFS=$IFS
+IFS=:
+for d in $PATH; do
+  [ -n "$d" ] || d=.
+  case "$d" in */) d=${d%/};; esac
+  if [ "$d" != "$SELF_DIR" ] && [ -x "$d/zig" ] && [ "$d/zig" != "$0" ]; then
+    REAL_ZIG="$d/zig"
+    break
+  fi
+done
+IFS=$OLD_IFS
+
+if [ -z "$REAL_ZIG" ]; then
+  echo "zig-shim: no real zig found on PATH (after $SELF_DIR)" >&2
+  exit 1
+fi
+
+# Strip the Cortex-A53 erratum-843419 workaround flag in all spellings:
+#   -Wl,--fix-cortex-a53-843419   -Wl,-mfix-cortex-a53-843419
+#   -mfix-cortex-a53-843419       --fix-cortex-a53-843419
+#   -Xlinker --fix-cortex-a53-843419   (and -Xlinker -mfix-... pairs)
+# Any other -Wl,... argument is kept untouched.
+#
+# Positional-parameter rotation: each iteration shifts one original arg
+# off the front and appends kept args to the back, so "$@" ends up
+# holding exactly the kept args, in original order.
+n=$#
+i=0
+while [ "$i" -lt "$n" ]; do
+  arg=$1
+  shift
+  case "$arg" in
+    -Wl,--fix-cortex-a53-843419|-Wl,-mfix-cortex-a53-843419|\
+    -mfix-cortex-a53-843419|--fix-cortex-a53-843419)
+      # Drop it.
+      ;;
+    -Wl,*fix-cortex-a53-843419*)
+      # e.g. a combined -Wl,flag1,--fix-cortex-a53-843419,flag2 form.
+      ;;
+    -Xlinker)
+      if [ $# -gt 0 ]; then
+        case "$1" in
+          *fix-cortex-a53-843419*)
+            # Drop the pair: the -Xlinker and its flag argument.
+            shift
+            i=$((i + 1))
+            ;;
+          *)
+            set -- "$@" "$arg"
+            ;;
+        esac
+      else
+        set -- "$@" "$arg"
+      fi
+      ;;
+    *)
+      set -- "$@" "$arg"
+      ;;
+  esac
+  i=$((i + 1))
+done
+
+exec "$REAL_ZIG" "$@"

@@ -239,10 +239,23 @@ fn fill_numbers(
             let item = match formatted {
                 TransformOut::Num(n) => Item::Num(n),
                 TransformOut::Str(s) => Item::Str(s),
+                // A transform threw: stop immediately (F7 — the old
+                // code kept filling with empty strings for up to a
+                // million items before the entrypoint could surface it).
+                TransformOut::Abort => return Err(BracesError::TransformAborted),
             };
             range.push(pad(item, max_len, to_number)?);
         }
-        a = if descending { a - step } else { a + step };
+        // Stagnation break: once `|a| >= 2^53` a step below the f64 ULP
+        // no longer changes `a` (`1e23 + 1 === 1e23`), so the loop would
+        // never terminate. The JS reference hangs here too (verified: it
+        // OOMs on `{1e23..1e23}`); we emit the current value once and
+        // stop — a deliberate safety divergence from the reference.
+        let next = if descending { a - step } else { a + step };
+        if next == a {
+            break;
+        }
+        a = next;
         index += 1;
     }
 
@@ -424,6 +437,8 @@ fn fill_letters(
         range.push(match formatted {
             TransformOut::Num(n) => Item::Num(n),
             TransformOut::Str(s) => Item::Str(s),
+            // A transform threw: stop immediately (F7).
+            TransformOut::Abort => return Err(BracesError::TransformAborted),
         });
         a = if descending { a - step } else { a + step };
         index += 1;
@@ -466,10 +481,6 @@ pub fn fill(
 
     // step = step || opts.step || 1 — JS falsy chain. step_arg is a string;
     // empty string is falsy (cannot happen from reduce, but keep semantics).
-    enum StepNum {
-        Num(f64),
-        Invalid,
-    }
     let mut step_num: Option<f64> = None;
     let mut step_invalid = false;
     if let Some(s) = step_arg {
@@ -485,12 +496,18 @@ pub fn fill(
     if step_num.is_none() && !step_invalid {
         if let Some(ref sv) = fopts.step {
             match sv {
-                // JS falsy chain: 0 and NaN fall through to 1; non-integers
-                // fail isNumber → invalidStep.
-                StepVal::Num(n) if jsnum::is_integer_num(*n) && *n != 0.0 => {
-                    step_num = Some(*n)
+                // JS falsy chain: 0 and NaN fall through to 1; non-integer
+                // numbers (1.5, Infinity) fail isNumber → invalidStep
+                // (verified: expand('{1..5}', {step: 1.5}) === ["{1..5}"]).
+                StepVal::Num(n) => {
+                    if *n == 0.0 || n.is_nan() {
+                        // Fall through to 1.0 below.
+                    } else if !jsnum::is_integer_num(*n) {
+                        step_invalid = true;
+                    } else {
+                        step_num = Some(*n);
+                    }
                 }
-                StepVal::Num(_) => { /* 0/NaN/Infinity → fall through */ }
                 StepVal::Str(s) if !s.is_empty() => {
                     let n = jsnum::to_number(s);
                     if jsnum::is_integer_num(n) {
@@ -498,6 +515,25 @@ pub fn fill(
                     } else {
                         step_invalid = true;
                     }
+                }
+                StepVal::Invalid => {
+                    // Function step: fill-range returns [] for any
+                    // function step (verified live, whatever it returns
+                    // or whether a transform is also set).
+                    step_invalid = true;
+                }
+                StepVal::Symbol => {
+                    // JS `isNumber` coerces via `+step`, which throws
+                    // for a Symbol (ToNumeric). Only reachable when no
+                    // explicit pattern step won (numeric ranges throw
+                    // earlier in exceedsLimit; alpha ranges land here).
+                    return Err(BracesError::SymbolToNumber);
+                }
+                StepVal::BigInt(_) => {
+                    // `+bigint` throws in fill-range's isNumber
+                    // (exceedsLimit's Number() converts fine, so a
+                    // numeric range never reaches here with a BigInt).
+                    return Err(BracesError::BigIntToNumber);
                 }
                 _ => {}
             }

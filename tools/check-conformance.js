@@ -1,3 +1,4 @@
+
 'use strict';
 /**
  * check-conformance.js — EXACT conformance gate for the napi wrapper.
@@ -41,6 +42,20 @@ const outJson = opt('--out-json', null);
 
 const braces = require(wrapperPath);
 const corpus = JSON.parse(fs.readFileSync(corpusPath, 'utf8'));
+
+/**
+ * The corpus records `transform` as a string tag (functions are not
+ * JSON-serializable); the generator revived them into the real JS
+ * functions before recording (gen-conformance.js `TRANSFORMS`). Revive
+ * them the same way here, so the corpus exercises real JS functions
+ * through the napi transform bridge instead of the old string-tag
+ * fast path in the binding (G1).
+ */
+const TRANSFORMS = {
+  double: (v) => (typeof v === 'number' ? v * 2 : v),
+  alphaFoo: (v, i) => 'foo/' + String.fromCharCode(v) + '-' + i,
+  prefixN: (v) => 'N' + v,
+};
 
 const FNS = {
   expand: (p, o) => braces.expand(p, o),
@@ -112,10 +127,15 @@ for (let i = 0; i < corpus.length; i++) {
     });
     continue;
   }
+  // Revive a `transform` string tag into the real JS function it names.
+  const options = { ...(fx.options || {}) };
+  if (typeof options.transform === 'string' && TRANSFORMS[options.transform]) {
+    options.transform = TRANSFORMS[options.transform];
+  }
   let got,
     err = null;
   try {
-    got = fn(fx.pattern, fx.options);
+    got = fn(fx.pattern, options);
   } catch (e) {
     err = e;
   }
@@ -188,4 +208,19 @@ if (outJson) {
   );
   console.log(`\nwrote ${outJson}`);
 }
-process.exit(real.length === 0 && artifactsCovered ? 0 : 1);
+
+// G1: when BRACES_REF is set, actually execute the corpus-artifacts suite
+// (real-input equivalence vs the reference) instead of only checking the
+// file exists — the exit code gates on it.
+let artifactsRunOk = true;
+if (process.env.BRACES_REF) {
+  const { spawnSync } = require('child_process');
+  console.log('\n--- napi/test-corpus-artifacts.js (BRACES_REF is set) ---');
+  const r = spawnSync(process.execPath, [artifactsTestPath], {
+    stdio: 'inherit',
+    env: process.env,
+  });
+  artifactsRunOk = r.status === 0;
+  console.log(artifactsRunOk ? '  artifacts suite: PASS' : '  artifacts suite: FAIL');
+}
+process.exit(real.length === 0 && artifactsCovered && artifactsRunOk ? 0 : 1);

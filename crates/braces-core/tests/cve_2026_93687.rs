@@ -65,12 +65,59 @@ fn deep_ast(n_braces: usize) -> Ast {
     }
 }
 
-/// Deep-recursion cases run on a 64MB stack thread: they emulate the
-/// production (Node main thread, ~8MB) budget instead of the smaller
-/// cargo-test worker stacks.
-fn on_big_stack<F: FnOnce() + Send + 'static>(f: F) {
+/// A depth-2 AST: root with `n` text children — the G9 shape. Expanding
+/// it builds one output rope: a left-leaning `Concat` chain of depth `n`.
+fn wide_ast(n: usize) -> Ast {
+    let mut nodes: Vec<Node> = vec![Node::new(NodeType::Root)];
+    let mut children = Vec::with_capacity(n);
+    for _ in 0..n {
+        nodes.push(Node::text(vec![b'x' as u16]));
+        children.push(nodes.len() - 1);
+    }
+    for (i, &c) in children.iter().enumerate() {
+        nodes[c].parent = Some(0);
+        nodes[c].prev = if i == 0 { None } else { Some(children[i - 1]) };
+    }
+    nodes[0].children = children;
+    Ast {
+        nodes,
+        root: 0,
+        input: Vec::new(),
+    }
+}
+
+/// A cyclic AST: root -> brace_a -> brace_b -> brace_a (the innermost
+/// child points back at the outermost brace). Depth is unbounded, so
+/// every entry point must surface RangeError, never hang or crash.
+fn cyclic_ast() -> Ast {
+    let mut nodes: Vec<Node> = vec![Node::new(NodeType::Root)];
+    let a = {
+        nodes.push(Node::new(NodeType::Brace));
+        nodes.len() - 1
+    };
+    let b = {
+        nodes.push(Node::new(NodeType::Brace));
+        nodes.len() - 1
+    };
+    nodes[0].children = vec![a];
+    nodes[a].children = vec![b];
+    nodes[b].children = vec![a]; // cycle back to a
+    nodes[a].parent = Some(0);
+    nodes[b].parent = Some(a);
+    Ast {
+        nodes,
+        root: 0,
+        input: Vec::new(),
+    }
+}
+
+/// Deep cases run on a 512KB stack thread — the strictest production
+/// budget in the CVE (macOS worker threads; Windows defaults to 1MB).
+/// The old 64MB `on_big_stack` crutch hid the overflow: every walker is
+/// now iterative, so the suite must prove it on a small stack instead.
+fn on_small_stack<F: FnOnce() + Send + 'static>(f: F) {
     std::thread::Builder::new()
-        .stack_size(64 << 20)
+        .stack_size(512 << 10)
         .spawn(f)
         .expect("spawn")
         .join()
@@ -83,7 +130,7 @@ fn cve_chain_4999_does_not_crash() {
     // reference throws RangeError here; we must complete without crashing.
     let p = chain_exact(4999);
     assert_eq!(p.len(), 9999);
-    on_big_stack(move || {
+    on_small_stack(move || {
         let opts = Options::default();
         let out = api::expand_str(&p, &opts).expect("expand chain 4999 ok");
         // Reference behavior (byte-identical at every depth): nested
@@ -103,7 +150,7 @@ fn cve_depth_sweep_no_false_positives() {
         if d * 2 + 1 > 10_000 {
             continue;
         }
-        on_big_stack(move || {
+        on_small_stack(move || {
             let opts = Options::default();
             assert!(api::expand_str(&p, &opts).is_ok(), "expand depth {d}");
             assert!(api::compile_str(&p, &opts).is_ok(), "compile depth {d}");
@@ -157,9 +204,10 @@ fn cve_guard_fires_past_limit() {
 #[test]
 fn cve_guard_boundary() {
     // depth = n_braces + 2; 10,000 is allowed, 10,001 is not. (Also
-    // proves the walkers themselves survive ~10k-deep recursion.)
+    // proves the walkers themselves survive ~10k-deep traversal on a
+    // 512KB stack — the old recursive walkers needed 64MB here.)
     let opts = Options::default();
-    on_big_stack(move || {
+    on_small_stack(move || {
         let opts = Options::default();
         let mut ast_ok = deep_ast(9_998);
         assert!(api::expand_ast(&mut ast_ok, &opts).is_ok(), "depth 10000 ok");
@@ -193,4 +241,67 @@ fn cve_guard_boundary() {
         "RangeError",
         "stringify depth 10001 errors"
     );
+}
+
+#[test]
+fn cve_wide_shallow_ast_no_crash() {
+    // G9: depth-2, N=100_000 text nodes — one output rope, a
+    // left-leaning concat chain of depth N. The old code SIGSEGV'd here
+    // (recursive Rope::write_into/write_many: N=15k default on a 1MB
+    // stack, N=80k with nodupes:true on 8MB) and spent O(N^2) time in
+    // the per-node prefix cache (N=100k timed out). Both paths must now
+    // complete on a 512KB stack with the exact single output.
+    on_small_stack(move || {
+        let opts = Options::default();
+        let mut ast = wide_ast(100_000);
+        let out = api::expand_ast(&mut ast, &opts).expect("expand wide ok");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].len(), 100_000);
+        assert!(out[0].bytes().all(|b| b == b'x'));
+
+        // Same shape through the nodupes path (per-rope write_into).
+        let mut nodupes_opts = Options::default();
+        nodupes_opts.nodupes = true;
+        let mut ast = wide_ast(100_000);
+        let out = api::expand_ast(&mut ast, &nodupes_opts).expect("expand wide nodupes ok");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].len(), 100_000);
+
+        // Same shape through write_many (the napi pack path).
+        let mut ast = wide_ast(100_000);
+        let ropes = api::expand_ast_ropes(&mut ast, &opts).expect("ropes wide ok");
+        assert_eq!(ropes.len(), 1);
+        let mut buf: Vec<u16> = Vec::new();
+        braces_core::expand::Rope::write_many(&ropes, &mut buf);
+        assert_eq!(buf.len(), 100_000);
+        assert!(buf.iter().all(|&u| u == b'x' as u16));
+    });
+}
+
+#[test]
+fn cve_cyclic_ast_surfaces_range_error() {
+    // G10: a cyclic AST has unbounded depth. Every entry point must
+    // surface the typed RangeError — never hang (cycle-aware depth
+    // guard) and never crash (iterative walkers).
+    let opts = Options::default();
+    let mut ast = cyclic_ast();
+    let e = api::expand_ast(&mut ast, &opts)
+        .map(|_| ())
+        .expect_err("expand cyclic errors");
+    assert_eq!(e.name(), "RangeError");
+    assert_eq!(e.message(), "Maximum call stack size exceeded");
+
+    let mut ast = cyclic_ast();
+    let e = api::compile_ast(&mut ast, &opts)
+        .map(|_| ())
+        .expect_err("compile cyclic errors");
+    assert_eq!(e.name(), "RangeError");
+    assert_eq!(e.message(), "Maximum call stack size exceeded");
+
+    let ast = cyclic_ast();
+    let e = api::stringify_ast(&ast, &opts)
+        .map(|_| ())
+        .expect_err("stringify cyclic errors");
+    assert_eq!(e.name(), "RangeError");
+    assert_eq!(e.message(), "Maximum call stack size exceeded");
 }

@@ -87,6 +87,11 @@ fn eq_ascii(s: &[u16], lit: &str) -> bool {
 
 fn parse_decimal(s: &[u16], neg: bool) -> f64 {
     // [digits][.digits][e[+-]digits] with at least one digit overall.
+    // Validate the syntax, then delegate to Rust's `f64::from_str`: it
+    // parses "1e999999999" to `Infinity` in O(len) time with no heap
+    // blowup (the old `shift_exp` materialised a ~1 GB digit string for
+    // that 15-byte input, and the `i32` exponent accumulator wrapped on
+    // "1e2147483648").
     let mut i = 0;
     let n = s.len();
     let mut int_digits = 0;
@@ -105,99 +110,54 @@ fn parse_decimal(s: &[u16], neg: bool) -> f64 {
     if int_digits + frac_digits == 0 {
         return f64::NAN;
     }
-    let mut exp: i32 = 0;
-    let mut exp_start: usize = n;
     if i < n && (s[i] == b'e' as u16 || s[i] == b'E' as u16) {
-        exp_start = i;
         i += 1;
-        let mut exp_neg = false;
         if i < n && (s[i] == b'+' as u16 || s[i] == b'-' as u16) {
-            exp_neg = s[i] == b'-' as u16;
             i += 1;
         }
-        let mut ed = 0;
         let start = i;
         while i < n && s[i] >= b'0' as u16 && s[i] <= b'9' as u16 {
-            ed = ed * 10 + (s[i] - b'0' as u16) as i32;
             i += 1;
         }
         if i == start {
             return f64::NAN;
         }
-        exp = if exp_neg { -ed } else { ed };
     }
     if i != n {
         return f64::NAN;
     }
-    // exponent present: hand the mantissa (without the exponent suffix)
-    // to the shifter
-    let mant_end = if exp == 0 { i } else { exp_start };
+    // The validated text is pure ASCII ([0-9.eE+-]), so the u8 cast is exact.
     let mut buf = String::with_capacity(n + 1);
     if neg {
         buf.push('-');
     }
-    for &c in &s[..mant_end] {
+    for &c in s {
         buf.push(c as u8 as char);
     }
-    if exp == 0 {
-        return buf.parse::<f64>().unwrap_or(f64::NAN);
-    }
-    shift_exp(exp, &buf)
+    buf.parse::<f64>().unwrap_or(f64::NAN)
 }
 
-/// Apply the decimal exponent shift, re-emit, and parse with f64.
-fn shift_exp(exp: i32, buf: &str) -> f64 {
-    // Split mantissa into digits and decimal position, shift, re-emit.
-    let (intpart, fracpart) = match buf.find('.') {
-        Some(p) => (&buf[..p], &buf[p + 1..]),
-        None => (buf, ""),
-    };
-    let neg = intpart.starts_with('-');
-    let intd = intpart.trim_start_matches('-');
-    let mut digits: Vec<u8> = Vec::new();
-    digits.extend(intd.bytes().filter(|b| b.is_ascii_digit()));
-    let frac_digits: Vec<u8> = fracpart.bytes().filter(|b| b.is_ascii_digit()).collect();
-    let point = digits.len() as i32; // decimal point sits after `point` digits
-    digits.extend(frac_digits);
-    // strip leading zeros for exponent math (keep at least one digit)
-    let new_point = point + exp;
-    let mut out = String::new();
-    if neg {
-        out.push('-');
-    }
-    if new_point <= 0 {
-        out.push_str("0.");
-        for _ in 0..-new_point {
-            out.push('0');
-        }
-        for d in &digits {
-            out.push(*d as char);
-        }
-    } else if new_point as usize >= digits.len() {
-        for d in &digits {
-            out.push(*d as char);
-        }
-        for _ in 0..(new_point as usize - digits.len()) {
-            out.push('0');
-        }
-    } else {
-        for d in &digits[..new_point as usize] {
-            out.push(*d as char);
-        }
-        out.push('.');
-        for d in &digits[new_point as usize..] {
-            out.push(*d as char);
-        }
-    }
-    out.parse::<f64>().unwrap_or(f64::NAN)
-}
-
-/// JS whitespace trim (WhiteSpace + LineTerminator set relevant here).
-fn trim_js(s: &[u16]) -> &[u16] {
+/// JS whitespace trim (the full ES `WhiteSpace | LineTerminator` set,
+/// which `StringToNumber` and `String.prototype.trim` both trim).
+pub(crate) fn trim_js(s: &[u16]) -> &[u16] {
     let is_ws = |c: u16| {
         matches!(
             c,
-            0x0009 | 0x000A | 0x000B | 0x000C | 0x000D | 0x0020 | 0x00A0 | 0xFEFF
+            0x0009
+                | 0x000A
+                | 0x000B
+                | 0x000C
+                | 0x000D
+                | 0x0020
+                | 0x00A0
+                | 0x1680
+                | 0x2000..=0x200A
+                | 0x2028
+                | 0x2029
+                | 0x202F
+                | 0x205F
+                | 0x3000
+                | 0xFEFF
         )
     };
     let mut a = 0;
@@ -262,92 +222,66 @@ pub fn num_to_string(v: f64) -> Vec<u16> {
         out.extend_from_slice(&buf[i..]);
         return out;
     }
+    // Shortest decimal digits from Rust's `{a:e}` (Ryu-shortest -- the
+    // same digits JS Number::toString produces), then the ECMA
+    // Number::toString notation rules. `format!("{a:.0}")` printed the
+    // exact binary expansion instead ("123456789012345683968" for the
+    // f64 nearest 123456789012345680000, where JS prints
+    // "123456789012345680000"); the exponent form is shortest for every
+    // magnitude, so one path serves integers and fractions alike.
+    let e = format!("{a:e}"); // "1.2345678901234568e20", "1e23", "1.5e-7"
+    let (mant, exp) = e.split_once('e').unwrap_or((e.as_str(), "0"));
+    let exp10: i32 = exp.parse().unwrap_or(0);
+    let digits: String = mant.chars().filter(|&c| c != '.').collect();
+    let k = digits.len() as i32;
+    let n = exp10 + 1; // decimal-point position: value = digits x 10^(n-k)
     let mut out = String::new();
     if neg {
         out.push('-');
     }
-    if a.fract() == 0.0 {
-        // integer-valued
-        if a < 1e21 {
-            out.push_str(&format!("{a:.0}"));
-            return out.encode_utf16().collect();
+    if k <= n && n <= 21 {
+        // plain integer: digits + trailing zeros
+        out.push_str(&digits);
+        for _ in 0..(n - k) {
+            out.push('0');
         }
-        // exponential for >= 1e21
-        let digits = format!("{a:.0}");
-        let exp10 = (digits.len() - 1) as i32;
-        let stripped = digits.trim_end_matches('0');
-        let stripped = if stripped.is_empty() { "0" } else { stripped };
-        push_exp(&mut out, stripped, exp10);
-        return out.encode_utf16().collect();
-    }
-    // non-integers: use Rust's shortest repr, then apply JS notation rules
-    let s = format!("{a}");
-    if a >= 1e21 || a < 1e-6 {
-        // convert decimal string to exponential
-        let (digits, point) = decimal_parts(&s);
-        push_exp(&mut out, &digits, point - 1);
+    } else if 0 < n && n <= 21 {
+        // plain decimal with a point
+        out.push_str(&digits[..n as usize]);
+        out.push('.');
+        out.push_str(&digits[n as usize..]);
+    } else if -6 < n && n <= 0 {
+        // small fraction: 0.000ddd
+        out.push_str("0.");
+        for _ in 0..(-n) {
+            out.push('0');
+        }
+        out.push_str(&digits);
     } else {
-        out.push_str(&s);
+        // scientific: d[.rest]e+-(n-1)
+        let mut it = digits.chars();
+        out.push(it.next().unwrap_or('0'));
+        let rest: String = it.collect();
+        if !rest.is_empty() {
+            out.push('.');
+            out.push_str(&rest);
+        }
+        out.push('e');
+        let e10 = n - 1;
+        if e10 >= 0 {
+            out.push('+');
+        }
+        out.push_str(&e10.to_string());
     }
     out.encode_utf16().collect()
 }
 
+/// JS `String.fromCharCode(v)`: ToUint16(v) as a single UTF-16 unit.
+#[inline]
 fn lit(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-/// Split a Rust decimal float string ("123.456") into (digits, point_index)
-/// where the value = 0.digits * 10^point_index.
-fn decimal_parts(s: &str) -> (String, i32) {
-    let mut digits = String::new();
-    let mut point: i32 = 0;
-    let mut seen_dot = false;
-    for ch in s.chars() {
-        if ch == '.' {
-            seen_dot = true;
-            continue;
-        }
-        if ch.is_ascii_digit() {
-            if !seen_dot {
-                point += 1;
-            }
-            digits.push(ch);
-        }
-    }
-    // strip leading zeros
-    let stripped = digits.trim_start_matches('0');
-    let dropped = (digits.len() - stripped.len()) as i32;
-    let mut d = stripped.to_string();
-    if d.is_empty() {
-        d.push('0');
-    }
-    // strip trailing zeros
-    while d.len() > 1 && d.ends_with('0') {
-        d.pop();
-    }
-    (d, point - dropped)
-}
-
-fn push_exp(out: &mut String, digits: &str, exp10: i32) {
-    let mut it = digits.chars();
-    out.push(it.next().unwrap_or('0'));
-    let rest: String = it.collect();
-    if !rest.is_empty() {
-        out.push('.');
-        out.push_str(&rest);
-    }
-    out.push('e');
-    if exp10 < 0 {
-        out.push('-');
-        out.push_str(&(-exp10).to_string());
-    } else {
-        out.push('+');
-        out.push_str(&exp10.to_string());
-    }
-}
-
-/// JS `String.fromCharCode(v)`: ToUint16(v) as a single UTF-16 unit.
-#[inline]
 pub fn from_char_code(v: f64) -> u16 {
     // ToIntegerOrInfinity then modulo 2^16 (as unsigned).
     let t = if v.is_nan() || v.is_infinite() {

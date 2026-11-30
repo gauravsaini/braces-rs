@@ -6,8 +6,9 @@
 //! `commas >> ranges == 0` (32-bit shift, count masked to 5 bits).
 
 use crate::ast::{Ast, NodeId, NodeType};
+use crate::error::BracesError;
 use crate::jsnum;
-use crate::options::RangeLimit;
+use crate::options::{RangeLimit, StepVal};
 
 /// `(commas >> (0 + ranges)) >> 0 === 0`, JS shift semantics.
 #[inline]
@@ -73,31 +74,67 @@ pub fn reduce(ast: &mut Ast, id: NodeId) -> Vec<Vec<u16>> {
 /// Port of `exceedsLimit(min, max, step = 1, limit)` as called by expand:
 /// `exceedsLimit(...args, options.step, rangeLimit)`. Positional quirk
 /// preserved: with an explicit pattern step, `options.step` lands in the
-/// `limit` slot and `rangeLimit` is ignored; the `step = 1` default applies
-/// only when the argument is `undefined`.
-pub fn exceeds_limit(args: &[Vec<u16>], opt_step: Option<f64>, range_limit: RangeLimit) -> bool {
+/// `limit` slot and `rangeLimit` is ignored; with a fractional pattern
+/// step (`reduce` splits `"1.5"` into `["1", "5", "1", ".5"]`) the
+/// `limit` slot holds `args[3]` and both `options.step` and `rangeLimit`
+/// are ignored; the `step = 1` default applies only when the argument is
+/// `undefined`.
+///
+/// Coercion order mirrors the reference: non-integer endpoints return
+/// `false` BEFORE any step/limit coercion (so `{a..e..2}` with a Symbol
+/// step does not throw here — and `{a..e}` with a Symbol step throws
+/// later, in `fill`); a Symbol in the step or limit slot of a numeric
+/// range throws `TypeError` (the JS `Number(Symbol)` / `>= Symbol`
+/// coercion), and a BigInt converts via `Number()` in both slots.
+pub fn exceeds_limit(
+    args: &[Vec<u16>],
+    opt_step: &Option<StepVal>,
+    range_limit: RangeLimit,
+) -> Result<bool, BracesError> {
+    let min = args.first().map(|v| v.as_slice()).unwrap_or(&[]);
+    let max = args.get(1).map(|v| v.as_slice()).unwrap_or(&[]);
+    if !jsnum::is_integer_str(min) || !jsnum::is_integer_str(max) {
+        return Ok(false);
+    }
+    // Coerce one StepVal the way JS Number() does: Symbol throws,
+    // BigInt converts, a function step is NaN, a string is ToNumber'd.
+    fn to_num(sv: &StepVal) -> Result<f64, BracesError> {
+        match sv {
+            StepVal::Num(n) => Ok(*n),
+            StepVal::Str(s) => Ok(jsnum::to_number(s)),
+            StepVal::Invalid => Ok(f64::NAN),
+            StepVal::Symbol => Err(BracesError::SymbolToNumber),
+            StepVal::BigInt(n) => Ok(*n),
+        }
+    }
     // limit === false disables (only reachable when args.len() == 2).
-    let limit_js: Option<f64> = if args.len() >= 3 {
-        opt_step
+    let limit_js: Option<f64> = if args.len() >= 4 {
+        // Fractional pattern step: the limit slot holds args[3]
+        // (e.g. ".5"); options.step and rangeLimit are ignored.
+        Some(jsnum::to_number(&args[3]))
+    } else if args.len() == 3 {
+        // Explicit pattern step: the limit slot holds options.step.
+        match opt_step {
+            None => None, // `>= undefined` is always false
+            Some(sv) => Some(to_num(sv)?),
+        }
     } else {
         match range_limit {
-            RangeLimit::Disabled => return false,
+            RangeLimit::Disabled => return Ok(false),
             RangeLimit::Num(n) => Some(n),
         }
     };
     let step: f64 = if args.len() >= 3 {
         jsnum::to_number(&args[2])
     } else {
-        opt_step.unwrap_or(1.0)
+        match opt_step {
+            None => 1.0,
+            Some(sv) => to_num(sv)?,
+        }
     };
-    let min = args.first().map(|v| v.as_slice()).unwrap_or(&[]);
-    let max = args.get(1).map(|v| v.as_slice()).unwrap_or(&[]);
-    if !jsnum::is_integer_str(min) || !jsnum::is_integer_str(max) {
-        return false;
-    }
     match limit_js {
-        None => false, // `>= undefined` is always false
-        Some(limit) => (jsnum::to_number(max) - jsnum::to_number(min)) / step >= limit,
+        None => Ok(false), // `>= undefined` is always false
+        Some(limit) => Ok((jsnum::to_number(max) - jsnum::to_number(min)) / step >= limit),
     }
 }
 

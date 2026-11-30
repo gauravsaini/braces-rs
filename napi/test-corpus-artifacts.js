@@ -25,14 +25,44 @@
  *
  * Usage: node test-corpus-artifacts.js [path-to-micromatch-braces]
  * (defaults to $BRACES_REF or the box reference checkout).
+ *
+ * PORTABLE (G20): without a reference checkout this suite has nothing
+ * to compare against — its whole point is ref-vs-ours equivalence — so
+ * it SKIPS cleanly (exit 0) when no reference can be found, instead of
+ * hard-failing on a missing /mnt/sdb1 path. Set BRACES_REF (or pass the
+ * path) to run it. A reference path given EXPLICITLY that does not
+ * exist is still a hard error.
  */
 const assert = require('assert');
 const fs = require('fs');
 
-let refPath = process.argv[2] || process.env.BRACES_REF;
-if (!refPath) {
-  const localRef = '/mnt/sdb1/braces-rs/micromatch-braces';
-  refPath = fs.existsSync(localRef) ? localRef : 'braces';
+const explicitRef = process.argv[2] || process.env.BRACES_REF || null;
+const defaultRef = '/mnt/sdb1/braces-rs/micromatch-braces';
+let refPath = null;
+if (explicitRef) {
+  refPath = explicitRef;
+  if (!fs.existsSync(refPath)) {
+    console.error(
+      `test-corpus-artifacts: reference not found at explicitly given path: ${refPath}\n` +
+        `  (set BRACES_REF to a micromatch/braces checkout, or leave it unset to skip this suite)`,
+    );
+    process.exit(1);
+  }
+} else if (fs.existsSync(defaultRef)) {
+  refPath = defaultRef;
+} else {
+  // Last reference before skipping: the installed `braces` package
+  // (devDependency, added on the Oct-21 line).
+  try {
+    require.resolve('braces');
+    refPath = 'braces';
+  } catch {
+    console.log(
+      'test-corpus-artifacts: SKIP (no micromatch/braces checkout found; ' +
+        'set BRACES_REF to run the 27 artifact-equivalence cases)',
+    );
+    process.exit(0);
+  }
 }
 const ref = require(refPath);
 const ours = require('./index.js');

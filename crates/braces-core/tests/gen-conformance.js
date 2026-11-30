@@ -5,6 +5,7 @@
  * Transforms are referenced by tag name (functions are not JSON-serializable).
  */
 const fs = require('fs');
+const path = require('path');
 const braces = require('./micromatch-braces');
 
 const TRANSFORMS = {
@@ -116,6 +117,33 @@ const PATTERNS = [
   '{1..1001}',
   '{1..1000000}',
   '{1..9007199254740991}',
+  '{000..299}',
+  // fractional pattern steps (F1, final review 2026-11-30): the JS
+  // reference displaces options and coerces the step as the range limit,
+  // so most of these THROW RangeError on expand but compile to a list.
+  '{1..5..1.5}',
+  '{1..5..0.5}',
+  '{1..10..2.5}',
+  '{5..1..1.5}',
+  '{a..e..1.5}',
+  '{01..05..1.5}',
+  '{1..5..2.0}',
+  '{1..5..10.5}',
+  '{1..20..10.5}',
+  '{1..5..1.25}',
+  '{1..5..0.0}',
+  '{5..1..2.0}',
+  '{1..1..1.5}',
+  // huge exponents (F1/G6 class): expand throws RangeError, compile works.
+  // EXCLUDED on purpose: '{1e21..1e21}', '{1e23..1e23}' and
+  // '{9007199254740992..9007199254740994}' — the JS reference dies with
+  // a V8 fatal growing the array forever on those (verified 2026-11-30);
+  // record() runs in-process, so a fatal would kill the whole generator.
+  // Those three are covered in napi/test-adversarial.js (child-process
+  // dual-mode) instead.
+  '{1..1e21}',
+  '{1..1e23}',
+  '{1e999999999..2}',
   '{1..}',
   '{..5}',
   '{...}',
@@ -248,7 +276,13 @@ const PATTERNS = [
   '{é,è,ê}',
   '🎉{a,b}',
   'a{😀,😃}b',
-  '{a b,c}',
+  '{a\u00a0b,c}',
+  // NBSP-only inputs (final review 2026-11-30 — the corpus previously
+  // only had NBSP inside a word, never NBSP-only): bare NBSP, NBSP as a
+  // sole brace item, NBSP as one item of a list.
+  '\u00a0',
+  '{\u00a0}',
+  '{\u00a0,b}',
   '{﻿a,b}',
   '{a,b}﻿',
   '{日本,中国}',
@@ -325,6 +359,7 @@ const OPTSETS = [
   { rangeLimit: 0 },
   { maxLength: 4 },
   { step: 2 },
+  { step: 1.5 },
   { capture: true },
   { wrap: true },
   { strictZeros: true },
@@ -406,7 +441,13 @@ for (const p of ['a/{b,c}/d', '{01..10}', '{a,b']) {
 }
 
 /* ------------------------------------ write ----------------------------------- */
-fs.writeFileSync('/tmp/braceslane-a/conformance.json', JSON.stringify(out, null, 1));
+// Writes next to this script (crates/braces-core/tests/conformance.json),
+// not to a hardcoded /tmp path — the old path silently wrote outside the
+// repo and the regenerated corpus had to be copied back by hand.
+fs.writeFileSync(
+  path.join(__dirname, 'conformance.json'),
+  JSON.stringify(out, null, 1),
+);
 console.log('fixtures:', out.length);
 const errs = out.filter((r) => r.error);
 console.log('errors captured:', errs.length);

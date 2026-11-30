@@ -1,0 +1,206 @@
+{
+  "node": "v20.19.4",
+  "machine": "linux/x64",
+  "cpus": "Intel(R) Core(TM) i7-7700 CPU @ 3.60GHz",
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "rustflags": "",
+  "harness": {
+    "warmup": 5000,
+    "durationMs": 3000,
+    "reps": 5,
+    "batch": 128,
+    "coldN": 20000
+  },
+  "results": [
+    {
+      "pattern": "literal (no braces)",
+      "js": 288346,
+      "rs": 903124,
+      "speedup": 3.13,
+      "jsMin": 285254,
+      "rsMin": 900895,
+      "jsP50": 288346,
+      "rsP50": 903124
+    },
+    {
+      "pattern": "small list",
+      "js": 136644,
+      "rs": 532467,
+      "speedup": 3.9,
+      "jsMin": 131460,
+      "rsMin": 515547,
+      "jsP50": 136644,
+      "rsP50": 532467
+    },
+    {
+      "pattern": "padded range",
+      "js": 22844,
+      "rs": 40005,
+      "speedup": 1.75,
+      "jsMin": 20363,
+      "rsMin": 33211,
+      "jsP50": 22844,
+      "rsP50": 40005
+    },
+    {
+      "pattern": "stepped range",
+      "js": 210965,
+      "rs": 300388,
+      "speedup": 1.42,
+      "jsMin": 202030,
+      "rsMin": 260919,
+      "jsP50": 210965,
+      "rsP50": 300388
+    },
+    {
+      "pattern": "alpha range",
+      "js": 189839,
+      "rs": 349341,
+      "speedup": 1.84,
+      "jsMin": 184227,
+      "rsMin": 306892,
+      "jsP50": 189839,
+      "rsP50": 349341
+    },
+    {
+      "pattern": "nested",
+      "js": 103993,
+      "rs": 169735,
+      "speedup": 1.63,
+      "jsMin": 96635,
+      "rsMin": 159701,
+      "jsP50": 103993,
+      "rsP50": 169735
+    },
+    {
+      "pattern": "big range",
+      "js": 8067,
+      "rs": 11426,
+      "speedup": 1.42,
+      "jsMin": 7422,
+      "rsMin": 10681,
+      "jsP50": 8067,
+      "rsP50": 11426
+    },
+    {
+      "pattern": "multi-group",
+      "js": 1988,
+      "rs": 3803,
+      "speedup": 1.91,
+      "jsMin": 1716,
+      "rsMin": 3689,
+      "jsP50": 1988,
+      "rsP50": 3803
+    },
+    {
+      "pattern": "non-flat multi-group",
+      "js": 17009,
+      "rs": 35205,
+      "speedup": 2.07,
+      "jsMin": 14989,
+      "rsMin": 32582,
+      "jsP50": 17009,
+      "rsP50": 35205
+    },
+    {
+      "pattern": "expand nodupes",
+      "js": 68673,
+      "rs": 160460,
+      "speedup": 2.34,
+      "jsMin": 65596,
+      "rsMin": 133077,
+      "jsP50": 68673,
+      "rsP50": 160460
+    },
+    {
+      "pattern": "compile padded",
+      "js": 253186,
+      "rs": 455279,
+      "speedup": 1.8,
+      "jsMin": 240548,
+      "rsMin": 437866,
+      "jsP50": 253186,
+      "rsP50": 455279
+    },
+    {
+      "pattern": "compile stepped",
+      "js": 233080,
+      "rs": 440450,
+      "speedup": 1.89,
+      "jsMin": 227791,
+      "rsMin": 390882,
+      "jsP50": 233080,
+      "rsP50": 440450
+    },
+    {
+      "pattern": "compile flat",
+      "js": 309867,
+      "rs": 354700,
+      "speedup": 1.14,
+      "jsMin": 275128,
+      "rsMin": 285607,
+      "jsP50": 309867,
+      "rsP50": 354700
+    },
+    {
+      "pattern": "compile nested",
+      "js": 254884,
+      "rs": 307847,
+      "speedup": 1.21,
+      "jsMin": 236574,
+      "rsMin": 277796,
+      "jsP50": 254884,
+      "rsP50": 307847
+    },
+    {
+      "pattern": "compile nested deep",
+      "js": 170462,
+      "rs": 222948,
+      "speedup": 1.31,
+      "jsMin": 150434,
+      "rsMin": 162831,
+      "jsP50": 170462,
+      "rsP50": 222948
+    },
+    {
+      "pattern": "default compile",
+      "js": 335206,
+      "rs": 383635,
+      "speedup": 1.14,
+      "jsMin": 249545,
+      "rsMin": 326108,
+      "jsP50": 335206,
+      "rsP50": 383635
+    },
+    {
+      "pattern": "default expand",
+      "js": 125731,
+      "rs": 187637,
+      "speedup": 1.49,
+      "jsMin": 122662,
+      "rsMin": 172533,
+      "jsP50": 125731,
+      "rsP50": 187637
+    },
+    {
+      "pattern": "expandMany batch-100",
+      "js": 678,
+      "rs": 1481,
+      "speedup": 2.19,
+      "jsMin": 621,
+      "rsMin": 1221,
+      "jsP50": 678,
+      "rsP50": 1481
+    },
+    {
+      "pattern": "compile cold (uncached)",
+      "js": 65643,
+      "rs": 203782,
+      "speedup": 3.1,
+      "jsMin": 54622,
+      "rsMin": 164828,
+      "jsP50": 65643,
+      "rsP50": 203782
+    }
+  ]
+}

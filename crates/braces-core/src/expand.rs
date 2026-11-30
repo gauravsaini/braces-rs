@@ -29,6 +29,9 @@ use std::rc::Rc;
 /// stringified subtree, or a literal brace for the enclose path).
 type Seg = Rc<[u16]>;
 
+// Kept for the Rope rework (CVE lane): allow(dead_code) rather than
+// deletion, so the iterative-`write_into` rewrite can reuse these helpers.
+#[allow(dead_code)]
 fn seg_of(s: &[u16]) -> Seg {
     Rc::from(s)
 }
@@ -128,6 +131,7 @@ impl Rope {
 
     /// This rope as a tree rope in `arena` (inline leaves and foreign
     /// ropes are materialised into it — rare, test-only by construction).
+    #[allow(dead_code)] // CVE lane owns the Rope rework; kept for reuse.
     fn as_tree(&self, arena: &RopeArena) -> Rope {
         match &self.arena {
             Some(a) if Rc::ptr_eq(a, arena) && self.leaf.is_none() => self.clone(),
@@ -154,6 +158,7 @@ impl Rope {
     /// Adopt `other` into this rope's arena (deep transplant), used only
     /// when arenas differ — inside one expand call all ropes share the
     /// arena, so this stays O(1).
+    #[allow(dead_code)] // CVE lane owns the Rope rework; kept for reuse.
     fn other_idx(&self, other: &Rope) -> u32 {
         match (&self.arena, &other.arena) {
             (Some(a), Some(b)) if Rc::ptr_eq(a, b) => other.idx,
@@ -167,6 +172,7 @@ impl Rope {
     }
 
     /// `self + other` as a new rope (one arena push, no byte copies).
+    #[allow(dead_code)] // CVE lane owns the Rope rework; kept for reuse.
     fn concat(&self, other: &Rope) -> Rope {
         if self.len == 0 {
             return other.clone();
@@ -202,6 +208,7 @@ impl Rope {
     }
 
     /// `self + "{" + inner + "}"` — the enclose path for invalid braces.
+    #[allow(dead_code)] // CVE lane owns the Rope rework; kept for reuse.
     fn concat_enclosed(&self, inner: &Rope) -> Rope {
         let arena = self.arena();
         let l = Rope::from_units_in(&arena, vec![b'{' as u16]);
@@ -210,6 +217,7 @@ impl Rope {
     }
 
     /// `"{" + self + "}"` as a single rope (q-empty enclose branch).
+    #[allow(dead_code)] // CVE lane owns the Rope rework; kept for reuse.
     fn enclosed(&self) -> Rope {
         let arena = self.arena();
         let l = Rope::from_units_in(&arena, vec![b'{' as u16]);
@@ -218,29 +226,33 @@ impl Rope {
     }
 
     /// Append this rope's bytes to `out` — the one and only full copy of
-    /// the output bytes. Traversal is recursive; depth is bounded by the
-    /// pattern's segment count (concat chains lean right by construction
-    /// and realistic patterns stay well under a hundred deep).
+    /// the output bytes.
+    ///
+    /// CVE-2026-93687 (G9): traversal is iterative over an explicit heap
+    /// stack — zero recursion. A depth-2 AST with N text nodes builds one
+    /// left-leaning `Concat` chain of depth N, which the old recursive
+    /// traversal overflowed (SIGSEGV at N=15k on a 1MB stack, N=80k with
+    /// `nodupes:true` on an 8MB stack); the heap stack survives any N.
     pub fn write_into(&self, out: &mut Vec<u16>) {
         if let Some(seg) = &self.leaf {
             out.extend_from_slice(seg);
             return;
-        }
-        fn rec(arena: &[RopeNode], idx: u32, out: &mut Vec<u16>) {
-            match &arena[idx as usize] {
-                RopeNode::Leaf(s) => out.extend_from_slice(s),
-                RopeNode::Concat { l, r, .. } => {
-                    rec(arena, *l, out);
-                    rec(arena, *r, out);
-                }
-            }
         }
         if self.idx == 0 {
             return;
         }
         let arena = self.arena();
         let a = arena.borrow();
-        rec(&a, self.idx, out);
+        let mut stack: Vec<u32> = vec![self.idx];
+        while let Some(idx) = stack.pop() {
+            match &a[idx as usize] {
+                RopeNode::Leaf(s) => out.extend_from_slice(s),
+                RopeNode::Concat { l, r, .. } => {
+                    stack.push(*r);
+                    stack.push(*l);
+                }
+            }
+        }
     }
 
     /// Join the segments into the final string.
@@ -252,32 +264,42 @@ impl Rope {
 
     /// Append many ropes into `out`. Ropes produced by one expand() call
     /// share a single arena — it is borrowed exactly once, and traversal
-    /// is iterative over a reusable index stack. Concat subtrees of
-    /// >= 16 units are materialised into a per-node cache on first write
-    /// (shared prefixes of multi-group expansions are otherwise
-    /// re-traversed once per suffix combination); root nodes are never
-    /// cached (each is written exactly once).
+    /// is iterative over an explicit heap stack (zero recursion).
+    ///
+    /// CVE-2026-93687 (G9): the per-node cache that used to materialise
+    /// every `>= 16`-unit subtree on first write allocated O(N^2) bytes
+    /// on unshared linear chains (a depth-2 AST with N text nodes: each
+    /// of the N prefix nodes cached its whole prefix — N=100k timed out).
+    /// Now only nodes referenced MORE THAN ONCE are cached (shared
+    /// prefixes of multi-group expansions, which is what the cache is
+    /// for); unshared chains are traversed once, in O(N) time and O(1)
+    /// extra memory. Root nodes are never cached (each is written
+    /// exactly once).
+    ///
+    /// Shared-subtree caches are materialised up front, in ascending
+    /// arena order: a node's children always have smaller indices than
+    /// the node itself (append-only arena), so by the time a shared node
+    /// is materialised every shared descendant already has its cache
+    /// and the materialisation is a single linear pass.
     pub fn write_many(ropes: &[Rope], out: &mut Vec<u16>) {
         /// Minimum subtree size worth caching (units).
         const CACHE_MIN: usize = 16;
-        fn write_node(arena: &[RopeNode], idx: u32, out: &mut Vec<u16>, is_root: bool) {
-            match &arena[idx as usize] {
-                RopeNode::Leaf(s) => out.extend_from_slice(s),
-                RopeNode::Concat { l, r, len, cache } => {
-                    if !is_root && *len >= CACHE_MIN {
-                        if let Some(c) = cache.borrow().as_ref() {
-                            out.extend_from_slice(c);
-                            return;
+        /// Iteratively append one subtree's bytes, honouring already
+        /// materialised caches of shared subtrees.
+        fn write_node(arena: &[RopeNode], cacheable: &[bool], idx: u32, out: &mut Vec<u16>) {
+            let mut stack: Vec<u32> = vec![idx];
+            while let Some(idx) = stack.pop() {
+                match &arena[idx as usize] {
+                    RopeNode::Leaf(s) => out.extend_from_slice(s),
+                    RopeNode::Concat { l, r, len, cache } => {
+                        if cacheable[idx as usize] && *len >= CACHE_MIN {
+                            if let Some(c) = cache.borrow().as_ref() {
+                                out.extend_from_slice(c);
+                                continue;
+                            }
                         }
-                        let mut tmp: Vec<u16> = Vec::with_capacity(*len);
-                        write_node(arena, *l, &mut tmp, false);
-                        write_node(arena, *r, &mut tmp, false);
-                        let seg: Seg = Rc::from(tmp);
-                        out.extend_from_slice(&seg);
-                        *cache.borrow_mut() = Some(seg);
-                    } else {
-                        write_node(arena, *l, out, false);
-                        write_node(arena, *r, out, false);
+                        stack.push(*r);
+                        stack.push(*l);
                     }
                 }
             }
@@ -291,9 +313,40 @@ impl Rope {
         };
         if let (Some(a), true) = (shared, all_shared) {
             let arena = a.borrow();
+            // Reference counts: every `Concat` child edge plus one per
+            // rope root. A node with count > 1 is shared between outputs
+            // (or between a parent and another rope) and is worth caching.
+            let mut refcount = vec![0u32; arena.len()];
+            for n in arena.iter() {
+                if let RopeNode::Concat { l, r, .. } = n {
+                    refcount[*l as usize] += 1;
+                    refcount[*r as usize] += 1;
+                }
+            }
             for r in ropes {
                 if r.idx != 0 {
-                    write_node(&arena, r.idx, out, true);
+                    refcount[r.idx as usize] += 1;
+                }
+            }
+            let cacheable: Vec<bool> = refcount.iter().map(|&c| c > 1).collect();
+            // Materialise every shared subtree once, ascending: children
+            // (smaller indices) already have their caches when a parent
+            // is materialised, so each pass is linear in the subtree.
+            for idx in 1..arena.len() {
+                if !cacheable[idx] {
+                    continue;
+                }
+                if let RopeNode::Concat { len, cache, .. } = &arena[idx] {
+                    if *len >= CACHE_MIN && cache.borrow().is_none() {
+                        let mut tmp: Vec<u16> = Vec::with_capacity(*len);
+                        write_node(&arena, &cacheable, idx as u32, &mut tmp);
+                        *cache.borrow_mut() = Some(Rc::from(tmp));
+                    }
+                }
+            }
+            for r in ropes {
+                if r.idx != 0 {
+                    write_node(&arena, &cacheable, r.idx, out);
                 }
             }
         } else {
@@ -436,6 +489,25 @@ fn as_queue(flat: Vec<W>) -> Q {
     QueueVal::Many(flat.into_iter().map(QueueVal::One).collect())
 }
 
+/// One frame of the explicit heap stack for the iterative expand walk:
+/// the node being danced over, its queue ids, and the resume position in
+/// its (cloned) children list.
+///
+/// CVE-2026-93687 (G10): the walk used to recurse once per AST level,
+/// overflowing 1–2 MB stacks on `chain(4999)` long before the
+/// `MAX_AST_DEPTH` guard could fire. The frame stack lives on the heap,
+/// so depth is bounded only by `MAX_AST_DEPTH` (still enforced by
+/// `expand()` via `check_depth`); the native stack stays flat.
+struct WalkFrame {
+    node: NodeId,
+    qid: NodeId,
+    queue_id: NodeId,
+    enclose: bool,
+    node_ty: NodeType,
+    children: Vec<NodeId>,
+    next: usize,
+}
+
 pub struct Expander<'a> {
     ast: &'a mut Ast,
     queues: Vec<Vec<Q>>,
@@ -450,15 +522,23 @@ impl<'a> Expander<'a> {
             if ty == NodeType::Brace || ty == NodeType::Root {
                 return id;
             }
-            id = self
-                .ast
-                .node(id)
-                .parent
-                .expect("walk only visits nodes with brace/root ancestors");
+            // A programmatic AST can have a parent chain that ends without
+            // a brace/root ancestor (e.g. a bare `{type: 'paren'}` root):
+            // fall back to the root instead of panicking. The reference
+            // returns `[]` for a bare paren root; for a bare text root it
+            // throws a TypeError, which we do not reproduce here.
+            match self.ast.node(id).parent {
+                Some(p) => id = p,
+                None => return self.ast.root,
+            }
         }
     }
 
-    fn walk(&mut self, node: NodeId, parent: Option<NodeId>) -> Result<(), BracesError> {
+    /// Entry logic of the old recursive walk: reset the node's queue and
+    /// run the leaf/range early-return branches. Returns `Some(frame)`
+    /// when the node has children to dance over, `None` when it was
+    /// fully handled by an early return.
+    fn enter(&mut self, node: NodeId, parent: Option<NodeId>) -> Result<Option<WalkFrame>, BracesError> {
         self.queues[node] = Vec::new();
         let qid = match parent {
             Some(p) => self.nearest_queue(p),
@@ -478,7 +558,7 @@ impl<'a> Expander<'a> {
             let popped = self.queues[qid].pop();
             let r = append(&mut self.arena, popped, QueueVal::One(leaf), false);
             self.queues[qid].push(as_queue(r));
-            return Ok(());
+            return Ok(None);
         }
 
         if ty == NodeType::Brace && invalid != Some(true) && nchildren == 2 {
@@ -486,15 +566,25 @@ impl<'a> Expander<'a> {
             let popped = self.queues[qid].pop();
             let r = append(&mut self.arena, popped, QueueVal::One(leaf), false);
             self.queues[qid].push(as_queue(r));
-            return Ok(());
+            return Ok(None);
         }
 
         if has_nodes && ranges > 0 {
             let args = reduce(self.ast, node);
-            if exceeds_limit(&args, self.opts.step_num(), self.opts.range_limit) {
+            if exceeds_limit(&args, &self.opts.limit_step, self.opts.range_limit)? {
                 return Err(BracesError::RangeLimit);
             }
-            let fopts = FillOptions::from_options(self.opts, false);
+            // Displaced options: with a fractional pattern step
+            // (`args.len() >= 4`) the reference calls
+            // `fill(...args, options)` with the 4th arg (e.g. ".5") in
+            // the options slot, so every option — transform, step,
+            // capture, wrap — is dropped (fill-range reads them off a
+            // string, i.e. undefined).
+            let fopts = if args.len() >= 4 {
+                FillOptions::default()
+            } else {
+                FillOptions::from_options(self.opts, false)
+            };
             let out = fill(
                 args.first().map(|v| v.as_slice()).unwrap_or(&[]),
                 args.get(1).map(|v| v.as_slice()),
@@ -529,7 +619,7 @@ impl<'a> Expander<'a> {
                 }
             }
             self.ast.node_mut(node).children.clear();
-            return Ok(());
+            return Ok(None);
         }
 
         let enclose = enclose_brace(self.ast, node);
@@ -537,36 +627,71 @@ impl<'a> Expander<'a> {
         let children = self.ast.node(node).children.clone();
         let node_ty = ty;
 
-        for (i, child) in children.iter().enumerate() {
-            let cty = self.ast.node(*child).ty;
-            if cty == NodeType::Comma && node_ty == NodeType::Brace {
-                if i == 1 {
-                    self.queues[queue_id].push(QueueVal::One(W::EMPTY));
+        Ok(Some(WalkFrame {
+            node,
+            qid,
+            queue_id,
+            enclose,
+            node_ty,
+            children,
+            next: 0,
+        }))
+    }
+
+    fn walk(&mut self, node: NodeId, parent: Option<NodeId>) -> Result<(), BracesError> {
+        let mut stack: Vec<WalkFrame> = Vec::new();
+        if let Some(f) = self.enter(node, parent)? {
+            stack.push(f);
+        }
+        // Each frame is popped into a local before its children are
+        // processed, so entering a child (which mutates `self`) never
+        // borrows the frame it suspends. A suspended frame is pushed
+        // back with `next` already advanced; when the child frame is
+        // done the parent resumes at exactly the next child — the same
+        // order the recursive walk visited them in.
+        while let Some(mut frame) = stack.pop() {
+            loop {
+                if frame.next >= frame.children.len() {
+                    break; // frame done; drop it, resume the frame below
                 }
-                self.queues[queue_id].push(QueueVal::One(W::EMPTY));
-                continue;
-            }
-            if cty == NodeType::Close {
-                let stash = std::mem::take(&mut self.queues[queue_id]);
-                let popped = self.queues[qid].pop();
-                let r = append(&mut self.arena, popped, QueueVal::Many(stash), enclose);
-                self.queues[qid].push(as_queue(r));
-                continue;
-            }
-            let cval = self.ast.node(*child).value.clone();
-            if cty != NodeType::Open {
-                if let Some(v) = cval {
-                    if !v.is_empty() {
-                        let leaf = leaf_in(&mut self.arena, v);
-                        let popped = self.queues[queue_id].pop();
-                        let r = append(&mut self.arena, popped, QueueVal::One(leaf), false);
-                        self.queues[queue_id].push(as_queue(r));
-                        continue;
+                let i = frame.next;
+                frame.next += 1;
+                let child = frame.children[i];
+                let cty = self.ast.node(child).ty;
+                if cty == NodeType::Comma && frame.node_ty == NodeType::Brace {
+                    if i == 1 {
+                        self.queues[frame.queue_id].push(QueueVal::One(W::EMPTY));
+                    }
+                    self.queues[frame.queue_id].push(QueueVal::One(W::EMPTY));
+                    continue;
+                }
+                if cty == NodeType::Close {
+                    let stash = std::mem::take(&mut self.queues[frame.queue_id]);
+                    let popped = self.queues[frame.qid].pop();
+                    let r = append(&mut self.arena, popped, QueueVal::Many(stash), frame.enclose);
+                    self.queues[frame.qid].push(as_queue(r));
+                    continue;
+                }
+                let cval = self.ast.node(child).value.clone();
+                if cty != NodeType::Open {
+                    if let Some(v) = cval {
+                        if !v.is_empty() {
+                            let leaf = leaf_in(&mut self.arena, v);
+                            let popped = self.queues[frame.queue_id].pop();
+                            let r = append(&mut self.arena, popped, QueueVal::One(leaf), false);
+                            self.queues[frame.queue_id].push(as_queue(r));
+                            continue;
+                        }
                     }
                 }
-            }
-            if self.ast.node(*child).has_nodes() {
-                self.walk(*child, Some(node))?;
+                if self.ast.node(child).has_nodes() {
+                    let parent_node = frame.node;
+                    stack.push(frame);
+                    if let Some(f) = self.enter(child, Some(parent_node))? {
+                        stack.push(f);
+                    }
+                    break;
+                }
             }
         }
         Ok(())

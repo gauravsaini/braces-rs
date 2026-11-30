@@ -1,89 +1,206 @@
 {
-  "meta": {},
+  "node": "v20.19.4",
+  "machine": "linux/x64",
+  "cpus": "Intel(R) Core(TM) i7-7700 CPU @ 3.60GHz",
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "rustflags": "",
+  "harness": {
+    "warmup": 5000,
+    "durationMs": 3000,
+    "reps": 5,
+    "batch": 128,
+    "coldN": 20000
+  },
   "results": [
     {
-      "pattern": "literal",
-      "js": 653284,
-      "rs": 1826904,
-      "speedup": 2.8
+      "pattern": "literal (no braces)",
+      "js": 534431,
+      "rs": 1494482,
+      "speedup": 2.8,
+      "jsMin": 339218,
+      "rsMin": 1422476,
+      "jsP50": 534431,
+      "rsP50": 1494482
     },
     {
       "pattern": "small list",
-      "js": 261050,
-      "rs": 1077382,
-      "speedup": 4.13
+      "js": 240220,
+      "rs": 995588,
+      "speedup": 4.14,
+      "jsMin": 237759,
+      "rsMin": 990893,
+      "jsP50": 240220,
+      "rsP50": 995588
     },
     {
       "pattern": "padded range",
-      "js": 44605,
-      "rs": 74790,
-      "speedup": 1.68
+      "js": 41818,
+      "rs": 69475,
+      "speedup": 1.66,
+      "jsMin": 26926,
+      "rsMin": 44007,
+      "jsP50": 41818,
+      "rsP50": 69475
     },
     {
       "pattern": "stepped range",
-      "js": 476261,
-      "rs": 698556,
-      "speedup": 1.47
+      "js": 208727,
+      "rs": 388026,
+      "speedup": 1.86,
+      "jsMin": 206506,
+      "rsMin": 385205,
+      "jsP50": 208727,
+      "rsP50": 388026
     },
     {
       "pattern": "alpha range",
-      "js": 424838,
-      "rs": 771352,
-      "speedup": 1.82
+      "js": 249918,
+      "rs": 406901,
+      "speedup": 1.63,
+      "jsMin": 247371,
+      "rsMin": 406456,
+      "jsP50": 249918,
+      "rsP50": 406901
     },
     {
       "pattern": "nested",
-      "js": 229528,
-      "rs": 294044,
-      "speedup": 1.28
+      "js": 133961,
+      "rs": 215092,
+      "speedup": 1.61,
+      "jsMin": 131867,
+      "rsMin": 212719,
+      "jsP50": 133961,
+      "rsP50": 215092
     },
     {
       "pattern": "big range",
-      "js": 16544,
-      "rs": 24187,
-      "speedup": 1.46
+      "js": 10807,
+      "rs": 14316,
+      "speedup": 1.32,
+      "jsMin": 10691,
+      "rsMin": 14264,
+      "jsP50": 10807,
+      "rsP50": 14316
     },
     {
       "pattern": "multi-group",
-      "js": 3610,
-      "rs": 6083,
-      "speedup": 1.69
+      "js": 2674,
+      "rs": 5196,
+      "speedup": 1.94,
+      "jsMin": 2422,
+      "rsMin": 4345,
+      "jsP50": 2674,
+      "rsP50": 5196
+    },
+    {
+      "pattern": "non-flat multi-group",
+      "js": 30998,
+      "rs": 69087,
+      "speedup": 2.23,
+      "jsMin": 30448,
+      "rsMin": 68484,
+      "jsP50": 30998,
+      "rsP50": 69087
+    },
+    {
+      "pattern": "expand nodupes",
+      "js": 152730,
+      "rs": 206059,
+      "speedup": 1.35,
+      "jsMin": 95008,
+      "rsMin": 203637,
+      "jsP50": 152730,
+      "rsP50": 206059
     },
     {
       "pattern": "compile padded",
-      "js": 664825,
-      "rs": 1096466,
-      "speedup": 1.65
+      "js": 311379,
+      "rs": 627715,
+      "speedup": 2.02,
+      "jsMin": 294621,
+      "rsMin": 608724,
+      "jsP50": 311379,
+      "rsP50": 627715
     },
     {
       "pattern": "compile stepped",
-      "js": 655214,
-      "rs": 1083533,
-      "speedup": 1.65
+      "js": 539798,
+      "rs": 962677,
+      "speedup": 1.78,
+      "jsMin": 509843,
+      "rsMin": 918761,
+      "jsP50": 539798,
+      "rsP50": 962677
+    },
+    {
+      "pattern": "compile flat",
+      "js": 770173,
+      "rs": 831008,
+      "speedup": 1.08,
+      "jsMin": 753856,
+      "rsMin": 815196,
+      "jsP50": 770173,
+      "rsP50": 831008
     },
     {
       "pattern": "compile nested",
-      "js": 860630,
-      "rs": 969408,
-      "speedup": 1.13
+      "js": 570695,
+      "rs": 642905,
+      "speedup": 1.13,
+      "jsMin": 419564,
+      "rsMin": 418055,
+      "jsP50": 570695,
+      "rsP50": 642905
+    },
+    {
+      "pattern": "compile nested deep",
+      "js": 423525,
+      "rs": 537465,
+      "speedup": 1.27,
+      "jsMin": 412855,
+      "rsMin": 525191,
+      "jsP50": 423525,
+      "rsP50": 537465
     },
     {
       "pattern": "default compile",
-      "js": 722066,
-      "rs": 899343,
-      "speedup": 1.25
+      "js": 672264,
+      "rs": 789304,
+      "speedup": 1.17,
+      "jsMin": 662590,
+      "rsMin": 776538,
+      "jsP50": 672264,
+      "rsP50": 789304
     },
     {
       "pattern": "default expand",
-      "js": 257733,
-      "rs": 410791,
-      "speedup": 1.59
+      "js": 153424,
+      "rs": 249690,
+      "speedup": 1.63,
+      "jsMin": 152524,
+      "rsMin": 249447,
+      "jsP50": 153424,
+      "rsP50": 249690
     },
     {
-      "pattern": "expandMany",
-      "js": 1372,
-      "rs": 2743,
-      "speedup": 2
+      "pattern": "expandMany batch-100",
+      "js": 791,
+      "rs": 1572,
+      "speedup": 1.99,
+      "jsMin": 784,
+      "rsMin": 1557,
+      "jsP50": 791,
+      "rsP50": 1572
+    },
+    {
+      "pattern": "compile cold (uncached)",
+      "js": 109925,
+      "rs": 303712,
+      "speedup": 2.76,
+      "jsMin": 97806,
+      "rsMin": 301547,
+      "jsP50": 109925,
+      "rsP50": 303712
     }
   ]
 }

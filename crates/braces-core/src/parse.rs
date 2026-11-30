@@ -9,11 +9,22 @@
 
 use crate::ast::{Ast, Node, NodeId, NodeType};
 use crate::error::BracesError;
-use crate::jsnum;
 use crate::options::ParseOpts;
 use crate::stringify::stringify_subtree;
 
 pub const MAX_LENGTH: f64 = 10000.0;
+
+/// Effective max length, mirroring JS `parse.js`:
+/// `typeof opts.maxLength === 'number' ? Math.min(MAX_LENGTH, opts.maxLength) : MAX_LENGTH`.
+/// A numeric NaN stays NaN, so `(len as f64) > NaN` is false and nothing
+/// is ever rejected; 0 / -1 / 2.5 keep their exact values in the error.
+pub fn resolve_max_length(max_length: Option<f64>) -> f64 {
+    match max_length {
+        Some(m) if m.is_nan() => f64::NAN,
+        Some(m) => MAX_LENGTH.min(m),
+        None => MAX_LENGTH,
+    }
+}
 
 const CH_BACKSLASH: u16 = b'\\' as u16;
 const CH_BACKTICK: u16 = b'`' as u16;
@@ -304,9 +315,20 @@ impl<'a> Parser<'a> {
                         .value
                         .clone()
                         .unwrap_or_default();
-                    let bv = self.ast.node_mut(before).value.as_mut().expect("text value");
-                    bv.extend_from_slice(&pv);
-                    bv.push(value);
+                    // JS `parse.js`: `before.value += prev.value + value`.
+                    // When `before` is a brace/paren node its value is
+                    // `undefined`, so the concatenation yields the literal
+                    // string "undefined..." (verified against the reference:
+                    // expand('{{a}...}') === ["{undefined...}"]).
+                    if let Some(bv) = self.ast.node_mut(before).value.as_mut() {
+                        bv.extend_from_slice(&pv);
+                        bv.push(value);
+                    } else {
+                        let mut v: Vec<u16> = "undefined".encode_utf16().collect();
+                        v.extend_from_slice(&pv);
+                        v.push(value);
+                        self.ast.node_mut(before).value = Some(v);
+                    }
                     self.prev = before;
                     self.ast.node_mut(self.block).ranges -= 1;
                     continue;
@@ -382,19 +404,11 @@ fn has_right_quote(input: &[u16], from: usize, q: u16) -> bool {
 
 /// Parse a pattern (UTF-16 code units) into an AST, port of `lib/parse.js`.
 pub fn parse(input: &[u16], opts: &ParseOpts) -> Result<Ast, BracesError> {
-    let max = match opts.max_length {
-        Some(m) => MAX_LENGTH.min(m),
-        None => MAX_LENGTH,
-    };
+    let max = resolve_max_length(opts.max_length);
     if (input.len() as f64) > max {
         return Err(BracesError::MaxLength {
             len: input.len(),
-            max: jsnum::num_to_string(max)
-                .iter()
-                .map(|&c| c as u8 as char)
-                .collect::<String>()
-                .parse::<usize>()
-                .unwrap_or(0),
+            max,
         });
     }
 
